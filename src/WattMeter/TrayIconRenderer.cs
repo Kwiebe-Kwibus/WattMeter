@@ -9,57 +9,98 @@ public sealed class TrayIconRenderer : IDisposable
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool DestroyIcon(IntPtr hIcon);
 
+    private readonly record struct RenderKey(
+        TrayMetric TopMetric,
+        TrayMetric BottomMetric,
+        string TopText,
+        int TopArgb,
+        string BottomText,
+        int BottomArgb,
+        int BorderArgb);
+
+    private const int IconSize = 32;
+    private readonly Bitmap _bmp;
+    private readonly Graphics _g;
+    private readonly StringFormat _measureFormat;
+    private readonly StringFormat _drawFormat;
     private Icon? _currentIcon;
+    private RenderKey? _lastKey;
+
+    public TrayIconRenderer()
+    {
+        _bmp = new Bitmap(IconSize, IconSize);
+        _bmp.SetResolution(96f, 96f);
+        _g = Graphics.FromImage(_bmp);
+        _g.SmoothingMode = SmoothingMode.AntiAlias;
+        _g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+
+        _measureFormat = new StringFormat(StringFormat.GenericTypographic);
+        _measureFormat.FormatFlags |= StringFormatFlags.NoWrap;
+
+        _drawFormat = new StringFormat(StringFormat.GenericTypographic)
+        {
+            Alignment = StringAlignment.Center,
+            LineAlignment = StringAlignment.Center,
+            FormatFlags = StringFormatFlags.NoWrap
+        };
+    }
 
     public Icon Render(TelemetrySnapshot snap, AppSettings settings)
     {
         (TrayMetric topMetric, TrayMetric bottomMetric) = settings.GetEffectiveTrayMetrics();
         (string topText, Color topColor) = FormatMetric(snap, settings, topMetric);
         (string bottomText, Color bottomColor) = FormatMetric(snap, settings, bottomMetric);
+        Color borderColor = GetAccentBorder(snap);
 
-        const int size = 32;
-        using var bmp = new Bitmap(size, size);
-        bmp.SetResolution(96f, 96f);
+        var key = new RenderKey(
+            topMetric,
+            bottomMetric,
+            topText,
+            topColor.ToArgb(),
+            bottomText,
+            bottomColor.ToArgb(),
+            borderColor.ToArgb());
 
-        using var g = Graphics.FromImage(bmp);
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-        g.Clear(Color.Transparent);
+        if (_currentIcon is not null && _lastKey == key)
+            return _currentIcon;
+
+        _g.Clear(Color.Transparent);
 
         using var bgBrush = new SolidBrush(Color.FromArgb(240, 22, 24, 31));
-        using var borderPen = new Pen(GetAccentBorder(snap), 1.5f);
-        using var path = CreateRoundedRect(new RectangleF(0.5f, 0.5f, size - 1.5f, size - 1.5f), 5f);
-        g.FillPath(bgBrush, path);
-        g.DrawPath(borderPen, path);
+        using var borderPen = new Pen(borderColor, 1.5f);
+        using var path = CreateRoundedRect(new RectangleF(0.5f, 0.5f, IconSize - 1.5f, IconSize - 1.5f), 5f);
+        _g.FillPath(bgBrush, path);
+        _g.DrawPath(borderPen, path);
 
         if (bottomMetric == TrayMetric.None && topMetric != TrayMetric.None)
         {
-            DrawFittedLine(g, topText, topColor, new RectangleF(1f, 3f, size - 2f, size - 6f), startPx: 16f);
+            DrawFittedLine(_g, topText, topColor, new RectangleF(1f, 3f, IconSize - 2f, IconSize - 6f), startPx: 16f);
         }
         else if (topMetric == TrayMetric.None && bottomMetric != TrayMetric.None)
         {
-            DrawFittedLine(g, bottomText, bottomColor, new RectangleF(1f, 3f, size - 2f, size - 6f), startPx: 16f);
+            DrawFittedLine(_g, bottomText, bottomColor, new RectangleF(1f, 3f, IconSize - 2f, IconSize - 6f), startPx: 16f);
         }
         else
         {
             if (topMetric != TrayMetric.None)
-                DrawFittedLine(g, topText, topColor, new RectangleF(1f, 2f, size - 2f, 14f));
+                DrawFittedLine(_g, topText, topColor, new RectangleF(1f, 2f, IconSize - 2f, 14f));
             if (bottomMetric != TrayMetric.None)
-                DrawFittedLine(g, bottomText, bottomColor, new RectangleF(1f, 16f, size - 2f, 14f));
+                DrawFittedLine(_g, bottomText, bottomColor, new RectangleF(1f, 16f, IconSize - 2f, 14f));
         }
 
-        IntPtr hIcon = bmp.GetHicon();
+        IntPtr hIcon = _bmp.GetHicon();
         Icon newIcon = (Icon)Icon.FromHandle(hIcon).Clone();
         DestroyIcon(hIcon);
 
         _currentIcon?.Dispose();
         _currentIcon = newIcon;
+        _lastKey = key;
         return newIcon;
     }
 
     internal static float ComputeFittedPixelSize(Graphics g, string text, float maxWidth, float startPx = 12.5f, float minPx = 7.5f)
     {
-        using var sf = StringFormat.GenericTypographic;
+        using var sf = new StringFormat(StringFormat.GenericTypographic);
         sf.FormatFlags |= StringFormatFlags.NoWrap;
 
         float px = startPx;
@@ -74,18 +115,12 @@ public sealed class TrayIconRenderer : IDisposable
         return minPx;
     }
 
-    private static void DrawFittedLine(Graphics g, string text, Color color, RectangleF box, float startPx = 12.5f)
+    private void DrawFittedLine(Graphics g, string text, Color color, RectangleF box, float startPx = 12.5f)
     {
         float px = ComputeFittedPixelSize(g, text, box.Width - 1f, startPx);
         using var font = new Font("Segoe UI", px, FontStyle.Bold, GraphicsUnit.Pixel);
         using var brush = new SolidBrush(color);
-        using var sf = new StringFormat(StringFormat.GenericTypographic)
-        {
-            Alignment = StringAlignment.Center,
-            LineAlignment = StringAlignment.Center,
-            FormatFlags = StringFormatFlags.NoWrap
-        };
-        g.DrawString(text, font, brush, box, sf);
+        g.DrawString(text, font, brush, box, _drawFormat);
     }
 
     internal static (string Text, Color Color) FormatMetric(TelemetrySnapshot snap, AppSettings settings, TrayMetric metric)
@@ -164,5 +199,9 @@ public sealed class TrayIconRenderer : IDisposable
     {
         _currentIcon?.Dispose();
         _currentIcon = null;
+        _g.Dispose();
+        _bmp.Dispose();
+        _measureFormat.Dispose();
+        _drawFormat.Dispose();
     }
 }

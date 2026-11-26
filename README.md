@@ -42,4 +42,9 @@ dotnet publish src/WattMeter/WattMeter.csproj -c Release -r win-x64 --self-conta
 
 ## Releases
 
-Push a `v*` tag (or trigger the `Release` GitHub Actions workflow manually) to build and attach `WattMeter.exe` and `WattMeter-win-x64.zip`.
+Each GitHub Release (`v*`) attaches:
+- `WattMeter.exe` — compressed self-contained single-file executable (zero runtime prerequisites)
+- `WattMeter-slim.exe` — lightweight framework-dependent executable (~8–10 MB, requires .NET 8 Desktop Runtime)
+- `WattMeter-win-x64.zip` — zipped standalone release
+
+Push a `v*` tag (or trigger the `Release` GitHub Actions workflow manually) to build and publish.

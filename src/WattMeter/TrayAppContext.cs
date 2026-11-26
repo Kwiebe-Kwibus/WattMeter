@@ -46,6 +46,7 @@ public sealed class TrayAppContext : ApplicationContext
     private ToolStripMenuItem _cItem = null!;
     private ToolStripMenuItem _fItem = null!;
     private SettingsForm? _settingsForm;
+    private string? _lastTooltip;
 
     public TrayAppContext(bool isElevated)
     {
@@ -84,9 +85,6 @@ public sealed class TrayAppContext : ApplicationContext
 
     private void StartSignalListener()
     {
-        var control = new Control();
-        control.CreateControl();
-
         _ = Task.Run(() =>
         {
             WaitHandle[] handles = [_showSignal, _signalCts.Token.WaitHandle];
@@ -134,7 +132,12 @@ public sealed class TrayAppContext : ApplicationContext
         _histories["wallW"].Add(now, snap.WallPowerW);
 
         _notifyIcon.Icon = _iconRenderer.Render(snap, _settings);
-        _notifyIcon.Text = BuildTooltip(snap);
+        string tooltip = BuildTooltip(snap);
+        if (tooltip != _lastTooltip)
+        {
+            _notifyIcon.Text = tooltip;
+            _lastTooltip = tooltip;
+        }
         _flyout.UpdateData(snap, _settings, _histories);
     }
 
@@ -332,6 +335,7 @@ public sealed class TrayAppContext : ApplicationContext
             () =>
             {
                 _timer.Interval = _settings.PollIntervalMs;
+                _flyout.RefreshAutostartStatus();
                 SampleAndRefresh();
             },
             RestartAsAdmin);
@@ -372,6 +376,7 @@ public sealed class TrayAppContext : ApplicationContext
         _notifyIcon.Visible = false;
         _notifyIcon.Dispose();
         _iconRenderer.Dispose();
+        _settingsForm?.Dispose();
         _flyout.Dispose();
         _monitor.Dispose();
         _showSignal.Dispose();

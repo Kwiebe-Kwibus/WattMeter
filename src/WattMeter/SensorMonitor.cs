@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Management;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using LibreHardwareMonitor.Hardware;
@@ -10,24 +11,73 @@ namespace WattMeter;
 
 public sealed class SensorMonitor : IDisposable
 {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SYSTEM_BATTERY_STATE
+    {
+        [MarshalAs(UnmanagedType.U1)] public bool AcOnLine;
+        [MarshalAs(UnmanagedType.U1)] public bool BatteryPresent;
+        [MarshalAs(UnmanagedType.U1)] public bool Charging;
+        [MarshalAs(UnmanagedType.U1)] public bool Discharging;
+        public byte Spare1, Spare2, Spare3, Spare4;
+        public uint Tag;
+        public uint MaxCapacity;
+        public uint RemainingCapacity;
+        public int Rate;
+        public uint EstimatedTime;
+        public uint DefaultAlert1;
+        public uint DefaultAlert2;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SYSTEM_POWER_STATUS
+    {
+        public byte ACLineStatus;
+        public byte BatteryFlag;
+        public byte BatteryLifePercent;
+        public byte SystemStatusFlag;
+        public int BatteryLifeTime;
+        public int BatteryFullLifeTime;
+    }
+
+    [DllImport("powrprof.dll")]
+    private static extern uint CallNtPowerInformation(
+        int informationLevel,
+        IntPtr inputBuffer,
+        uint inputBufferLength,
+        out SYSTEM_BATTERY_STATE outputBuffer,
+        uint outputBufferLength);
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS lpSystemPowerStatus);
+
     private readonly Computer _computer;
     private readonly IntelMsrReader _intelMsr = new();
     private readonly IntelIgclReader _intelIgcl = new();
     private readonly bool _isElevated;
     private bool _lhmOpened;
+    private bool _lhmProbed;
+    private bool _lhmCpuProvidesTelemetry;
+    private bool _lhmIgpuProvidesTelemetry;
+
     private string? _cachedCpuName;
     private string? _cachedIgpuName;
     private string? _cachedDgpuName;
+    private bool _hasBattery;
+    private bool _hasHardwarePowerMeter;
     private double? _cachedFullCapacityWh;
+    private double? _cachedBatteryVoltageV;
+    private int _voltageSampleCounter;
 
     public SensorMonitor(bool isElevated)
     {
         _isElevated = isElevated;
+        // Battery is read via fast Win32 CallNtPowerInformation / cached WMI instead of LHM polling.
         _computer = new Computer
         {
             IsCpuEnabled = true,
             IsGpuEnabled = true,
-            IsBatteryEnabled = true
+            IsBatteryEnabled = false
         };
 
         try
@@ -45,10 +95,10 @@ public sealed class SensorMonitor : IDisposable
             _lhmOpened = false;
         }
 
-        DetectStaticNames();
+        DetectStaticCapabilities();
     }
 
-    private void DetectStaticNames()
+    private void DetectStaticCapabilities()
     {
         try
         {
@@ -82,7 +132,19 @@ public sealed class SensorMonitor : IDisposable
         }
         catch { }
 
-        _cachedFullCapacityWh = ReadBatteryFullCapacityWh();
+        if (CallNtPowerInformation(5, IntPtr.Zero, 0, out var batState, (uint)Marshal.SizeOf<SYSTEM_BATTERY_STATE>()) == 0)
+        {
+            _hasBattery = batState.BatteryPresent;
+        }
+        else if (GetSystemPowerStatus(out var sps))
+        {
+            _hasBattery = (sps.BatteryFlag & 128) == 0;
+        }
+
+        if (_hasBattery)
+            _cachedFullCapacityWh = ReadBatteryFullCapacityWh();
+
+        _hasHardwarePowerMeter = ReadHardwarePowerMeterW().HasValue;
     }
 
     public TelemetrySnapshot Read(AppSettings settings)
@@ -100,15 +162,22 @@ public sealed class SensorMonitor : IDisposable
         double? dgpuPowerW = null;
         double? dgpuTempC = null;
 
-        double? lhmBatteryChargePct = null;
-        double? lhmBatterySignedW = null;
-
         if (_lhmOpened)
         {
             try
             {
                 foreach (IHardware hw in _computer.Hardware)
                 {
+                    if (_lhmProbed)
+                    {
+                        // Prune LHM nodes that yield zero power/temp telemetry (e.g. D3D-only iGPU or unsupported CPUID)
+                        // so we don't burn CPU recalculating 16 core loads or D3D counters every tick.
+                        if (hw.HardwareType == HardwareType.Cpu && !_lhmCpuProvidesTelemetry)
+                            continue;
+                        if (hw.HardwareType == HardwareType.GpuIntel && !_lhmIgpuProvidesTelemetry && !IsLikelyDiscreteIntel(hw.Name))
+                            continue;
+                    }
+
                     hw.Update();
                     foreach (IHardware sub in hw.SubHardware) sub.Update();
 
@@ -124,6 +193,8 @@ public sealed class SensorMonitor : IDisposable
                                 ?? MaxSensor(hw, SensorType.Temperature);
                             cpuIntegratedGpuPowerW = PickSensor(hw, SensorType.Power,
                                 "CPU Graphics", "GFX", "Integrated Graphics", "iGPU", "GT");
+                            if (!_lhmProbed)
+                                _lhmCpuProvidesTelemetry = cpuPowerW.HasValue || cpuTempC.HasValue || cpuIntegratedGpuPowerW.HasValue;
                             break;
 
                         case HardwareType.GpuNvidia:
@@ -156,28 +227,21 @@ public sealed class SensorMonitor : IDisposable
                                 igpuName = hw.Name;
                                 igpuPowerW = gp;
                                 igpuTempC = gt;
+                                if (!_lhmProbed && hw.HardwareType == HardwareType.GpuIntel)
+                                    _lhmIgpuProvidesTelemetry = gp.HasValue || gt.HasValue;
                             }
-                            break;
-
-                        case HardwareType.Battery:
-                            lhmBatteryChargePct ??= PickSensor(hw, SensorType.Level, "Charge Level");
-                            double? chargeRate = PickSensor(hw, SensorType.Power, "Charge Rate");
-                            double? dischargeRate = PickSensor(hw, SensorType.Power, "Discharge Rate");
-                            if (chargeRate is > 0 and < 500)
-                                lhmBatterySignedW = chargeRate.Value;
-                            else if (dischargeRate is > 0 and < 500)
-                                lhmBatterySignedW = -dischargeRate.Value;
                             break;
                     }
                 }
+                _lhmProbed = true;
             }
             catch
             {
-                // Continue with WMI readings if any LHM hardware query throws.
+                // Continue with fallback readers if any LHM hardware query throws.
             }
         }
 
-        // Direct Intel MSR fallback for newer Intel CPUs (e.g., Core Ultra Panther Lake 0xCC) when LHM 0.9.6 lacks CPUID table entries.
+        // Direct Intel MSR fallback for newer Intel CPUs (e.g., Core Ultra Panther Lake 0xCC).
         if (cpuName.Contains("Intel", StringComparison.OrdinalIgnoreCase) && (!cpuPowerW.HasValue || !cpuTempC.HasValue))
         {
             if (_intelMsr.TryRead(out double? msrPkgW, out double? msrPp1W, out double? msrTempC))
@@ -204,31 +268,28 @@ public sealed class SensorMonitor : IDisposable
             igpuPowerW = cpuIntegratedGpuPowerW;
         }
 
-        var wmiBattery = ReadWmiBattery();
-        bool hasBattery = wmiBattery.HasBattery || lhmBatteryChargePct.HasValue || lhmBatterySignedW.HasValue;
+        var battery = _hasBattery ? ReadBatteryFast() : default;
+        double? chargeRateW = battery.SignedPowerW is > 0 ? battery.SignedPowerW : null;
+        double? dischargeRateW = battery.SignedPowerW is < 0 ? Math.Abs(battery.SignedPowerW.Value) : null;
 
-        double? batteryPct = wmiBattery.ChargePercent ?? lhmBatteryChargePct;
-        double? batterySignedW = wmiBattery.HasBattery ? wmiBattery.SignedPowerW : lhmBatterySignedW;
+        TimeSpan? eta = _hasBattery
+            ? PowerCalculator.ComputeBatteryEta(
+                battery.IsCharging,
+                battery.IsDischarging,
+                battery.RemainingWh,
+                _cachedFullCapacityWh,
+                chargeRateW,
+                dischargeRateW) ?? battery.OsEta
+            : null;
 
-        double? chargeRateW = batterySignedW is > 0 ? batterySignedW : null;
-        double? dischargeRateW = batterySignedW is < 0 ? Math.Abs(batterySignedW.Value) : null;
-
-        TimeSpan? eta = PowerCalculator.ComputeBatteryEta(
-            wmiBattery.IsCharging,
-            wmiBattery.IsDischarging,
-            wmiBattery.RemainingWh,
-            _cachedFullCapacityWh,
-            chargeRateW,
-            dischargeRateW);
-
-        double? hwWallW = ReadHardwarePowerMeterW();
-        double restWatts = settings.EffectiveRestOfSystemWatts(hasBattery);
+        double? hwWallW = _hasHardwarePowerMeter ? ReadHardwarePowerMeterW() : null;
+        double restWatts = settings.EffectiveRestOfSystemWatts(_hasBattery);
 
         var (wallW, wallEstimated, systemW) = PowerCalculator.ComputeWallAndSystemPower(
-            wmiBattery.PowerOnline,
+            battery.PowerOnline,
             cpuPowerW,
             dgpuPowerW,
-            batterySignedW,
+            battery.SignedPowerW,
             hwWallW,
             restWatts,
             settings.AdapterEfficiency);
@@ -247,13 +308,13 @@ public sealed class SensorMonitor : IDisposable
             DgpuName = dgpuName,
             DgpuPowerW = dgpuPowerW,
             DgpuTempC = dgpuTempC,
-            HasBattery = hasBattery,
-            BatteryChargePercent = batteryPct,
-            BatteryPowerW = batterySignedW,
-            PowerOnline = wmiBattery.PowerOnline,
-            IsCharging = wmiBattery.IsCharging,
-            IsDischarging = wmiBattery.IsDischarging,
-            BatteryVoltageV = wmiBattery.VoltageV,
+            HasBattery = _hasBattery,
+            BatteryChargePercent = battery.ChargePercent,
+            BatteryPowerW = battery.SignedPowerW,
+            PowerOnline = battery.PowerOnline,
+            IsCharging = battery.IsCharging,
+            IsDischarging = battery.IsDischarging,
+            BatteryVoltageV = battery.VoltageV,
             BatteryEta = eta,
             HardwareWallPowerW = hwWallW,
             WallPowerW = wallW,
@@ -261,6 +322,109 @@ public sealed class SensorMonitor : IDisposable
             TotalSystemPowerW = systemW
         };
     }
+
+    private BatteryReading ReadBatteryFast()
+    {
+        bool? powerOnline = null;
+        bool? charging = null;
+        bool? discharging = null;
+        double? signedW = null;
+        double? remainingWh = null;
+        double? chargePct = null;
+        TimeSpan? osEta = null;
+
+        if (GetSystemPowerStatus(out var sps))
+        {
+            if (sps.ACLineStatus is 0 or 1) powerOnline = sps.ACLineStatus == 1;
+            if (sps.BatteryLifePercent <= 100) chargePct = sps.BatteryLifePercent;
+            if (sps.BatteryLifeTime > 0 && sps.BatteryLifeTime < 48 * 3600)
+                osEta = TimeSpan.FromSeconds(sps.BatteryLifeTime);
+        }
+
+        bool needWmiRate = false;
+        if (CallNtPowerInformation(5, IntPtr.Zero, 0, out var st, (uint)Marshal.SizeOf<SYSTEM_BATTERY_STATE>()) == 0 && st.BatteryPresent)
+        {
+            powerOnline ??= st.AcOnLine;
+            charging = st.Charging;
+            discharging = st.Discharging;
+
+            if (st.RemainingCapacity > 0 && st.RemainingCapacity < 500_000)
+                remainingWh = st.RemainingCapacity / 1000.0;
+
+            if (!st.Charging && !st.Discharging)
+            {
+                signedW = 0.0;
+            }
+            else if (st.Rate != -1 && st.Rate != int.MinValue && Math.Abs(st.Rate) < 500_000)
+            {
+                double watts = Math.Abs(st.Rate) / 1000.0;
+                signedW = st.Charging ? watts : -watts;
+            }
+            else
+            {
+                needWmiRate = true;
+            }
+        }
+        else
+        {
+            needWmiRate = true;
+        }
+
+        // Refresh WMI BatteryStatus only when rate isn't provided by Win32 syscall or periodically for voltage.
+        if (needWmiRate || (_voltageSampleCounter++ % 15 == 0))
+        {
+            ReadWmiBatterySupplement(ref powerOnline, ref charging, ref discharging, ref signedW, ref remainingWh);
+        }
+
+        return new BatteryReading(powerOnline, charging, discharging, signedW, _cachedBatteryVoltageV, remainingWh, chargePct, osEta);
+    }
+
+    private void ReadWmiBatterySupplement(
+        ref bool? powerOnline,
+        ref bool? charging,
+        ref bool? discharging,
+        ref double? signedW,
+        ref double? remainingWh)
+    {
+        try
+        {
+            using var searcher = new ManagementObjectSearcher("root\\WMI", "SELECT PowerOnline, Charging, Discharging, ChargeRate, DischargeRate, Voltage, RemainingCapacity FROM BatteryStatus");
+            foreach (ManagementObject obj in searcher.Get())
+            {
+                powerOnline = obj["PowerOnline"] as bool? ?? powerOnline;
+                charging = obj["Charging"] as bool? ?? charging;
+                discharging = obj["Discharging"] as bool? ?? discharging;
+
+                double? chargeW = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["ChargeRate"] ?? 0), 500_000);
+                double? dischargeW = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["DischargeRate"] ?? 0), 500_000);
+                double? voltageV = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["Voltage"] ?? 0), 50_000);
+                double? remWh = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["RemainingCapacity"] ?? 0), 500_000);
+
+                if (voltageV.HasValue) _cachedBatteryVoltageV = voltageV;
+                if (remWh.HasValue) remainingWh = remWh;
+
+                if (charging == true && chargeW.HasValue)
+                    signedW = chargeW.Value;
+                else if (discharging == true && dischargeW.HasValue)
+                    signedW = -dischargeW.Value;
+                else
+                    signedW ??= 0.0;
+
+                break;
+            }
+        }
+        catch { }
+    }
+
+    private readonly record struct BatteryReading(
+        bool? PowerOnline,
+        bool? IsCharging,
+        bool? IsDischarging,
+        double? SignedPowerW,
+        double? VoltageV,
+        double? RemainingWh,
+        double? ChargePercent,
+        TimeSpan? OsEta);
 
     private static IEnumerable<ISensor> EnumerateSensors(IHardware hw, SensorType type)
     {
@@ -322,7 +486,6 @@ public sealed class SensorMonitor : IDisposable
 
     internal static bool IsLikelyDiscreteIntel(string name)
     {
-        // Discrete Intel Arc cards use A3xx/A5xx/A7xx, B5xx/B7xx, or Arc Pro; B390/B370/140V/Graphics/UHD/Iris are integrated.
         return Regex.IsMatch(
             name,
             @"\b(A3[1578]0|A5[58]0|A7[57]0|B5[78]0|B7[57]0|Pro\s+[AB]\d+)\b",
@@ -339,74 +502,9 @@ public sealed class SensorMonitor : IDisposable
 
     internal static double? SanitizeAcpiMilliValue(uint rawValue, uint maxRealisticMilli)
     {
-        // ACPI _BST reports 0xFFFFFFFF for unknown values.
         if (rawValue == 0 || rawValue >= 0xFFFFFF00 || rawValue > maxRealisticMilli)
             return null;
         return rawValue / 1000.0;
-    }
-
-    private readonly record struct WmiBatteryInfo(
-        bool HasBattery,
-        bool? PowerOnline,
-        bool? IsCharging,
-        bool? IsDischarging,
-        double? SignedPowerW,
-        double? VoltageV,
-        double? RemainingWh,
-        double? ChargePercent);
-
-    private static WmiBatteryInfo ReadWmiBattery()
-    {
-        bool hasBattery = false;
-        bool? powerOnline = null;
-        bool? charging = null;
-        bool? discharging = null;
-        double? signedW = null;
-        double? voltageV = null;
-        double? remainingWh = null;
-        double? chargePct = null;
-
-        try
-        {
-            using var searcher = new ManagementObjectSearcher("root\\WMI", "SELECT PowerOnline, Charging, Discharging, ChargeRate, DischargeRate, Voltage, RemainingCapacity FROM BatteryStatus");
-            foreach (ManagementObject obj in searcher.Get())
-            {
-                hasBattery = true;
-                powerOnline = obj["PowerOnline"] as bool?;
-                charging = obj["Charging"] as bool?;
-                discharging = obj["Discharging"] as bool?;
-
-                double? chargeW = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["ChargeRate"] ?? 0), 500_000);
-                double? dischargeW = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["DischargeRate"] ?? 0), 500_000);
-                voltageV = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["Voltage"] ?? 0), 50_000);
-                remainingWh = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["RemainingCapacity"] ?? 0), 500_000);
-
-                if (charging == true && chargeW.HasValue)
-                    signedW = chargeW.Value;
-                else if (discharging == true && dischargeW.HasValue)
-                    signedW = -dischargeW.Value;
-                else
-                    signedW = 0.0;
-
-                break;
-            }
-        }
-        catch { }
-
-        try
-        {
-            using var pctSearcher = new ManagementObjectSearcher("SELECT EstimatedChargeRemaining FROM Win32_Battery");
-            foreach (ManagementObject obj in pctSearcher.Get())
-            {
-                hasBattery = true;
-                if (obj["EstimatedChargeRemaining"] is not null)
-                    chargePct = Math.Clamp(Convert.ToDouble(obj["EstimatedChargeRemaining"]), 0.0, 100.0);
-                break;
-            }
-        }
-        catch { }
-
-        return new WmiBatteryInfo(hasBattery, powerOnline, charging, discharging, signedW, voltageV, remainingWh, chargePct);
     }
 
     private static double? ReadBatteryFullCapacityWh()
