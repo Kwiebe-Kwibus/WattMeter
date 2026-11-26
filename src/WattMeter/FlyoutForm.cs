@@ -99,7 +99,7 @@ public sealed class FlyoutForm : Form
                       + (snap.DgpuName is not null || snap.DgpuPowerW.HasValue || snap.DgpuTempC.HasValue ? 1 : 0);
 
         int targetWidth = (int)Math.Round(452 * s);
-        int targetHeight = (int)Math.Round((54 + cards * 94 + 30) * s);
+        int targetHeight = (int)Math.Round((52 + cards * 86 + 28) * s);
         if (Width != targetWidth || Height != targetHeight)
         {
             Width = targetWidth;
@@ -193,8 +193,8 @@ public sealed class FlyoutForm : Form
 
         if (_snap is null) return;
 
-        float y = 52 * s;
-        float cardH = 86 * s;
+        float y = 50 * s;
+        float cardH = 78 * s;
         float gap = 8 * s;
 
         // 1. CPU
@@ -428,36 +428,35 @@ public sealed class FlyoutForm : Form
             g.DrawString(primaryValue, valFont, primaryBrush, new PointF(rightEdge, rect.Y + 6 * s), rightFormat);
         }
 
-        // Row 2: Clean hardware subtitle (narrower if inline bar is shown)
+        // Row 2: Clean hardware subtitle
         float subMaxW = rect.Width - padX - 10 * s;
-        var subRect = new RectangleF(rect.X + padX, rect.Y + 28 * s, subMaxW, 17 * s);
+        var subRect = new RectangleF(rect.X + padX, rect.Y + 26 * s, subMaxW, 16 * s);
         using var trimFormat = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
         g.DrawString(subtitle, subFont, mutedBrush, subRect, trimFormat);
 
-        // Optional slim visual bar at y+45s (Battery % bar OR Wall Power breakdown bar)
-        float sparkY = rect.Bottom - 23 * s - 7 * s;
+        // Optional slim visual bar at y+43s (Battery % bar OR Wall Power breakdown bar)
+        bool hasBar = batteryPercent.HasValue || wallBreakdown is not null;
         if (batteryPercent.HasValue)
-        {
-            DrawBatteryBar(g, s, rect.X + padX, rect.Y + 45 * s, rect.Width - padX - 10 * s, batteryPercent.Value, accent);
-            sparkY = rect.Bottom - 20 * s - 6 * s;
-        }
+            DrawBatteryBar(g, s, rect.X + padX, rect.Y + 43 * s, rect.Width - padX - 10 * s, batteryPercent.Value, accent);
         else if (wallBreakdown is not null)
-        {
-            DrawWallShareBar(g, s, rect.X + padX, rect.Y + 45 * s, rect.Width - padX - 10 * s, wallBreakdown, restBase);
-            sparkY = rect.Bottom - 20 * s - 6 * s;
-        }
+            DrawWallShareBar(g, s, rect.X + padX, rect.Y + 43 * s, rect.Width - padX - 10 * s, wallBreakdown, restBase);
 
-        // Row 3: Smooth gradient sparkline + Min/Avg/Max
-        float sparkW = 136 * s;
-        float sparkH = batteryPercent.HasValue || wallBreakdown is not null ? 20 * s : 24 * s;
-        var sparkRect = new RectangleF(rect.X + padX, sparkY, sparkW, sparkH);
-        DrawSparkline(g, sparkRect, history, accent);
-
+        // Row 3: Dynamic-width sparkline filling all space up to Min/Avg/Max
         string statText = FormatHistoryStats(history);
         if (!string.IsNullOrEmpty(extraStat))
             statText = $"{statText} · {extraStat}";
 
-        var statRect = new RectangleF(sparkRect.Right + 8 * s, sparkY + (sparkH - 14 * s) / 2f, rightEdge - (sparkRect.Right + 8 * s), 16 * s);
+        SizeF statSz = g.MeasureString(statText, statFont);
+        float maxStatW = Math.Min(statSz.Width + 2 * s, rect.Width * 0.56f);
+        float sparkX = rect.X + padX;
+        float sparkH = hasBar ? 18 * s : 24 * s;
+        float sparkY = rect.Bottom - sparkH - 6 * s;
+        float sparkW = Math.Max(80 * s, rightEdge - maxStatW - 12 * s - sparkX);
+
+        var sparkRect = new RectangleF(sparkX, sparkY, sparkW, sparkH);
+        DrawSparkline(g, sparkRect, history, accent);
+
+        var statRect = new RectangleF(sparkRect.Right + 10 * s, sparkY + (sparkH - 14 * s) / 2f, rightEdge - (sparkRect.Right + 10 * s), 16 * s);
         using var statRightFormat = new StringFormat
         {
             Alignment = StringAlignment.Far,
