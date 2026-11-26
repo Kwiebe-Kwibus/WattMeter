@@ -52,8 +52,8 @@ public sealed class FlyoutForm : Form
         StartPosition = FormStartPosition.Manual;
 
         float s = ScaleFactor;
-        Width = (int)Math.Round(450 * s);
-        Height = (int)Math.Round(430 * s);
+        Width = (int)Math.Round(374 * s);
+        Height = (int)Math.Round(400 * s);
 
         Deactivate += (_, _) =>
         {
@@ -98,7 +98,7 @@ public sealed class FlyoutForm : Form
                       + (snap.IgpuName is not null || snap.IgpuPowerW.HasValue || snap.IgpuTempC.HasValue ? 1 : 0)
                       + (snap.DgpuName is not null || snap.DgpuPowerW.HasValue || snap.DgpuTempC.HasValue ? 1 : 0);
 
-        int targetWidth = (int)Math.Round(452 * s);
+        int targetWidth = (int)Math.Round(374 * s);
         int targetHeight = (int)Math.Round((52 + cards * 86 + 28) * s);
         if (Width != targetWidth || Height != targetHeight)
         {
@@ -441,22 +441,20 @@ public sealed class FlyoutForm : Form
         else if (wallBreakdown is not null)
             DrawWallShareBar(g, s, rect.X + padX, rect.Y + 43 * s, rect.Width - padX - 10 * s, wallBreakdown, restBase);
 
-        // Row 3: Dynamic-width sparkline filling all space up to Min/Avg/Max
-        string statText = FormatHistoryStats(history);
-        if (!string.IsNullOrEmpty(extraStat))
-            statText = $"{statText} · {extraStat}";
-
-        SizeF statSz = g.MeasureString(statText, statFont);
-        float maxStatW = Math.Min(statSz.Width + 2 * s, rect.Width * 0.56f);
+        // Row 3: Compact fixed-width sparkline + Min/Avg/Max
         float sparkX = rect.X + padX;
+        float sparkW = 106 * s;
         float sparkH = hasBar ? 18 * s : 24 * s;
         float sparkY = rect.Bottom - sparkH - 6 * s;
-        float sparkW = Math.Max(80 * s, rightEdge - maxStatW - 12 * s - sparkX);
 
         var sparkRect = new RectangleF(sparkX, sparkY, sparkW, sparkH);
         DrawSparkline(g, sparkRect, history, accent);
 
-        var statRect = new RectangleF(sparkRect.Right + 10 * s, sparkY + (sparkH - 14 * s) / 2f, rightEdge - (sparkRect.Right + 10 * s), 16 * s);
+        string statText = FormatHistoryStats(history);
+        if (!string.IsNullOrEmpty(extraStat))
+            statText = $"{statText} · {extraStat}";
+
+        var statRect = new RectangleF(sparkRect.Right + 8 * s, sparkY + (sparkH - 14 * s) / 2f, rightEdge - (sparkRect.Right + 8 * s), 16 * s);
         using var statRightFormat = new StringFormat
         {
             Alignment = StringAlignment.Far,
