@@ -12,6 +12,21 @@ public enum TrayDisplayMode
     GpuPowerAndTemp
 }
 
+public enum TrayMetric
+{
+    SystemWatts,
+    BatteryWatts,
+    WallWatts,
+    CpuWatts,
+    GpuWatts,
+    IgpuWatts,
+    DgpuWatts,
+    CpuTemp,
+    GpuTemp,
+    BatteryPercent,
+    None
+}
+
 public sealed class AppSettings
 {
     public int PollIntervalMs { get; set; } = 2000;
@@ -22,6 +37,40 @@ public sealed class AppSettings
 
     [JsonConverter(typeof(JsonStringEnumConverter))]
     public TrayDisplayMode TrayMode { get; set; } = TrayDisplayMode.SystemAndCpuTemp;
+
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public TrayMetric? TrayTopMetric { get; set; } = null;
+
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public TrayMetric? TrayBottomMetric { get; set; } = null;
+
+    public (TrayMetric Top, TrayMetric Bottom) GetEffectiveTrayMetrics()
+    {
+        if (TrayTopMetric.HasValue || TrayBottomMetric.HasValue)
+            return (TrayTopMetric ?? TrayMetric.SystemWatts, TrayBottomMetric ?? TrayMetric.CpuTemp);
+
+        return TrayMode switch
+        {
+            TrayDisplayMode.BatteryAndCpuTemp => (TrayMetric.BatteryWatts, TrayMetric.CpuTemp),
+            TrayDisplayMode.WallAndCpuTemp => (TrayMetric.WallWatts, TrayMetric.CpuTemp),
+            TrayDisplayMode.CpuPowerAndTemp => (TrayMetric.CpuWatts, TrayMetric.CpuTemp),
+            TrayDisplayMode.GpuPowerAndTemp => (TrayMetric.GpuWatts, TrayMetric.GpuTemp),
+            _ => (TrayMetric.SystemWatts, TrayMetric.CpuTemp)
+        };
+    }
+
+    public void SetTrayPreset(TrayDisplayMode mode)
+    {
+        TrayMode = mode;
+        TrayTopMetric = null;
+        TrayBottomMetric = null;
+    }
+
+    public void SetTrayMetrics(TrayMetric top, TrayMetric bottom)
+    {
+        TrayTopMetric = top;
+        TrayBottomMetric = bottom;
+    }
 
     public double EffectiveRestOfSystemWatts(bool hasBattery) =>
         PowerCalculator.ResolveRestOfSystemWatts(RestOfSystemWatts, hasBattery);

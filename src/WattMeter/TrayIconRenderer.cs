@@ -13,8 +13,9 @@ public sealed class TrayIconRenderer : IDisposable
 
     public Icon Render(TelemetrySnapshot snap, AppSettings settings)
     {
-        (string topText, Color topColor) = GetTopMetric(snap, settings.TrayMode);
-        (string bottomText, Color bottomColor) = GetBottomMetric(snap, settings);
+        (TrayMetric topMetric, TrayMetric bottomMetric) = settings.GetEffectiveTrayMetrics();
+        (string topText, Color topColor) = FormatMetric(snap, settings, topMetric);
+        (string bottomText, Color bottomColor) = FormatMetric(snap, settings, bottomMetric);
 
         const int size = 32;
         using var bmp = new Bitmap(size, size);
@@ -31,8 +32,21 @@ public sealed class TrayIconRenderer : IDisposable
         g.FillPath(bgBrush, path);
         g.DrawPath(borderPen, path);
 
-        DrawFittedLine(g, topText, topColor, new RectangleF(1f, 2f, size - 2f, 14f));
-        DrawFittedLine(g, bottomText, bottomColor, new RectangleF(1f, 16f, size - 2f, 14f));
+        if (bottomMetric == TrayMetric.None && topMetric != TrayMetric.None)
+        {
+            DrawFittedLine(g, topText, topColor, new RectangleF(1f, 3f, size - 2f, size - 6f), startPx: 16f);
+        }
+        else if (topMetric == TrayMetric.None && bottomMetric != TrayMetric.None)
+        {
+            DrawFittedLine(g, bottomText, bottomColor, new RectangleF(1f, 3f, size - 2f, size - 6f), startPx: 16f);
+        }
+        else
+        {
+            if (topMetric != TrayMetric.None)
+                DrawFittedLine(g, topText, topColor, new RectangleF(1f, 2f, size - 2f, 14f));
+            if (bottomMetric != TrayMetric.None)
+                DrawFittedLine(g, bottomText, bottomColor, new RectangleF(1f, 16f, size - 2f, 14f));
+        }
 
         IntPtr hIcon = bmp.GetHicon();
         Icon newIcon = (Icon)Icon.FromHandle(hIcon).Clone();
@@ -60,9 +74,9 @@ public sealed class TrayIconRenderer : IDisposable
         return minPx;
     }
 
-    private static void DrawFittedLine(Graphics g, string text, Color color, RectangleF box)
+    private static void DrawFittedLine(Graphics g, string text, Color color, RectangleF box, float startPx = 12.5f)
     {
-        float px = ComputeFittedPixelSize(g, text, box.Width - 1f);
+        float px = ComputeFittedPixelSize(g, text, box.Width - 1f, startPx);
         using var font = new Font("Segoe UI", px, FontStyle.Bold, GraphicsUnit.Pixel);
         using var brush = new SolidBrush(color);
         using var sf = new StringFormat(StringFormat.GenericTypographic)
@@ -74,41 +88,41 @@ public sealed class TrayIconRenderer : IDisposable
         g.DrawString(text, font, brush, box, sf);
     }
 
-    private static (string Text, Color Color) GetTopMetric(TelemetrySnapshot snap, TrayDisplayMode mode)
+    internal static (string Text, Color Color) FormatMetric(TelemetrySnapshot snap, AppSettings settings, TrayMetric metric)
     {
-        double? watts = mode switch
+        return metric switch
         {
-            TrayDisplayMode.BatteryAndCpuTemp => snap.BatteryPowerW,
-            TrayDisplayMode.WallAndCpuTemp => snap.WallPowerW,
-            TrayDisplayMode.CpuPowerAndTemp => snap.CpuPowerW,
-            TrayDisplayMode.GpuPowerAndTemp => snap.DgpuPowerW ?? snap.IgpuPowerW,
-            _ => snap.TotalSystemPowerW ?? snap.BatteryPowerW ?? snap.CpuPowerW
+            TrayMetric.SystemWatts => FormatWatts(snap.TotalSystemPowerW ?? snap.BatteryPowerW ?? snap.CpuPowerW, Color.FromArgb(226, 232, 240)),
+            TrayMetric.BatteryWatts => FormatBatteryWatts(snap.BatteryPowerW),
+            TrayMetric.WallWatts => FormatWatts(snap.WallPowerW, snap.WallPowerIsEstimated ? Color.FromArgb(250, 204, 21) : Color.FromArgb(226, 232, 240)),
+            TrayMetric.CpuWatts => FormatWatts(snap.CpuPowerW, Color.FromArgb(56, 189, 248)),
+            TrayMetric.GpuWatts => FormatWatts(snap.DgpuPowerW ?? snap.IgpuPowerW, Color.FromArgb(192, 132, 252)),
+            TrayMetric.IgpuWatts => FormatWatts(snap.IgpuPowerW, Color.FromArgb(167, 139, 250)),
+            TrayMetric.DgpuWatts => FormatWatts(snap.DgpuPowerW, Color.FromArgb(244, 114, 182)),
+            TrayMetric.CpuTemp => FormatTemp(snap.CpuTempC, settings.UseFahrenheit, snap),
+            TrayMetric.GpuTemp => FormatTemp(snap.DgpuTempC ?? snap.IgpuTempC, settings.UseFahrenheit, snap),
+            TrayMetric.BatteryPercent => snap.HasBattery && snap.BatteryChargePercent.HasValue
+                ? ($"{snap.BatteryChargePercent.Value:F0}%", Color.FromArgb(148, 163, 184))
+                : ("--", Color.FromArgb(148, 163, 184)),
+            _ => ("", Color.Transparent)
         };
-
-        if (!watts.HasValue) return ("--", Color.FromArgb(160, 170, 185));
-
-        if (mode == TrayDisplayMode.BatteryAndCpuTemp)
-        {
-            if (watts.Value > 0.4) return ($"+{Math.Round(watts.Value):F0}W", Color.FromArgb(74, 222, 128));
-            if (watts.Value < -0.4) return ($"-{Math.Round(Math.Abs(watts.Value)):F0}W", Color.FromArgb(96, 165, 250));
-            return ("0W", Color.FromArgb(203, 213, 225));
-        }
-
-        double rounded = Math.Round(watts.Value);
-        string text = $"{rounded:F0}W";
-        Color color = mode == TrayDisplayMode.WallAndCpuTemp && snap.WallPowerIsEstimated
-            ? Color.FromArgb(250, 204, 21)
-            : Color.FromArgb(226, 232, 240);
-
-        return (text, color);
     }
 
-    private static (string Text, Color Color) GetBottomMetric(TelemetrySnapshot snap, AppSettings settings)
-    {
-        double? tempC = settings.TrayMode == TrayDisplayMode.GpuPowerAndTemp
-            ? (snap.DgpuTempC ?? snap.IgpuTempC)
-            : snap.CpuTempC;
+    private static (string Text, Color Color) FormatWatts(double? watts, Color color) =>
+        watts.HasValue
+            ? ($"{Math.Round(Math.Abs(watts.Value)):F0}W", color)
+            : ("--", Color.FromArgb(160, 170, 185));
 
+    private static (string Text, Color Color) FormatBatteryWatts(double? watts)
+    {
+        if (!watts.HasValue) return ("--", Color.FromArgb(160, 170, 185));
+        if (watts.Value > 0.4) return ($"+{Math.Round(watts.Value):F0}W", Color.FromArgb(74, 222, 128));
+        if (watts.Value < -0.4) return ($"-{Math.Round(Math.Abs(watts.Value)):F0}W", Color.FromArgb(96, 165, 250));
+        return ("0W", Color.FromArgb(203, 213, 225));
+    }
+
+    private static (string Text, Color Color) FormatTemp(double? tempC, bool useFahrenheit, TelemetrySnapshot snap)
+    {
         if (!tempC.HasValue)
         {
             if (snap.HasBattery && snap.BatteryChargePercent.HasValue)
@@ -116,17 +130,14 @@ public sealed class TrayIconRenderer : IDisposable
             return ("--", Color.FromArgb(148, 163, 184));
         }
 
-        double display = settings.UseFahrenheit ? tempC.Value * 9.0 / 5.0 + 32.0 : tempC.Value;
-        string text = $"{Math.Round(display):F0}°";
-
+        double display = useFahrenheit ? tempC.Value * 9.0 / 5.0 + 32.0 : tempC.Value;
         Color color = tempC.Value switch
         {
-            >= 85 => Color.FromArgb(248, 113, 113), // Red
-            >= 68 => Color.FromArgb(251, 191, 36),  // Amber
-            _ => Color.FromArgb(74, 222, 128)       // Green
+            >= 85 => Color.FromArgb(248, 113, 113),
+            >= 68 => Color.FromArgb(251, 191, 36),
+            _ => Color.FromArgb(74, 222, 128)
         };
-
-        return (text, color);
+        return ($"{Math.Round(display):F0}°", color);
     }
 
     private static Color GetAccentBorder(TelemetrySnapshot snap)

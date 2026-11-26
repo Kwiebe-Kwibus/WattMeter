@@ -41,6 +41,11 @@ public sealed class TrayAppContext : ApplicationContext
 
     private ToolStripMenuItem _autostartItem = null!;
     private ToolStripMenuItem _smoothingItem = null!;
+    private ToolStripMenuItem _modeMenu = null!;
+    private ToolStripMenuItem _pollMenu = null!;
+    private ToolStripMenuItem _cItem = null!;
+    private ToolStripMenuItem _fItem = null!;
+    private SettingsForm? _settingsForm;
 
     public TrayAppContext(bool isElevated)
     {
@@ -52,7 +57,7 @@ public sealed class TrayAppContext : ApplicationContext
         _flyout = new FlyoutForm(
             _settings,
             ResetMinMax,
-            () => StartupManager.OpenSettingsFile(_settings));
+            OpenSettingsDialog);
 
         _notifyIcon = new NotifyIcon
         {
@@ -173,23 +178,28 @@ public sealed class TrayAppContext : ApplicationContext
         var openItem = new ToolStripMenuItem($"Open WattMeter v{FlyoutForm.AppVersion}") { Font = new Font(menu.Font, FontStyle.Bold) };
         openItem.Click += (_, _) => _flyout.ShowNearTaskbar();
         menu.Items.Add(openItem);
+
+        var settingsItem = new ToolStripMenuItem("Settings...");
+        settingsItem.Click += (_, _) => OpenSettingsDialog();
+        menu.Items.Add(settingsItem);
+
         menu.Items.Add(new ToolStripSeparator());
 
         // Tray Icon Mode
-        var modeMenu = new ToolStripMenuItem("Tray Icon Metric");
-        AddModeItem(modeMenu, "System W / CPU Temp", TrayDisplayMode.SystemAndCpuTemp);
-        AddModeItem(modeMenu, "Battery ±W / CPU Temp", TrayDisplayMode.BatteryAndCpuTemp);
-        AddModeItem(modeMenu, "Wall W / CPU Temp", TrayDisplayMode.WallAndCpuTemp);
-        AddModeItem(modeMenu, "CPU W / CPU Temp", TrayDisplayMode.CpuPowerAndTemp);
-        AddModeItem(modeMenu, "GPU W / GPU Temp", TrayDisplayMode.GpuPowerAndTemp);
-        menu.Items.Add(modeMenu);
+        _modeMenu = new ToolStripMenuItem("Tray Icon Metric");
+        AddModeItem(_modeMenu, "System W / CPU Temp", TrayDisplayMode.SystemAndCpuTemp);
+        AddModeItem(_modeMenu, "Battery ±W / CPU Temp", TrayDisplayMode.BatteryAndCpuTemp);
+        AddModeItem(_modeMenu, "Wall W / CPU Temp", TrayDisplayMode.WallAndCpuTemp);
+        AddModeItem(_modeMenu, "CPU W / CPU Temp", TrayDisplayMode.CpuPowerAndTemp);
+        AddModeItem(_modeMenu, "GPU W / GPU Temp", TrayDisplayMode.GpuPowerAndTemp);
+        menu.Items.Add(_modeMenu);
 
         // Poll Interval
-        var pollMenu = new ToolStripMenuItem("Poll Interval");
-        AddPollItem(pollMenu, "1 second", 1000);
-        AddPollItem(pollMenu, "2 seconds (Default)", 2000);
-        AddPollItem(pollMenu, "5 seconds", 5000);
-        menu.Items.Add(pollMenu);
+        _pollMenu = new ToolStripMenuItem("Poll Interval");
+        AddPollItem(_pollMenu, "1 second", 1000);
+        AddPollItem(_pollMenu, "2 seconds (Default)", 2000);
+        AddPollItem(_pollMenu, "5 seconds", 5000);
+        menu.Items.Add(_pollMenu);
 
         // Smoothing
         _smoothingItem = new ToolStripMenuItem("Smoothing (EMA)") { Checked = _settings.SmoothingEnabled };
@@ -204,27 +214,25 @@ public sealed class TrayAppContext : ApplicationContext
 
         // Temperature Unit
         var unitMenu = new ToolStripMenuItem("Temperature Unit");
-        var cItem = new ToolStripMenuItem("Celsius (°C)") { Checked = !_settings.UseFahrenheit };
-        var fItem = new ToolStripMenuItem("Fahrenheit (°F)") { Checked = _settings.UseFahrenheit };
-        cItem.Click += (_, _) =>
+        _cItem = new ToolStripMenuItem("Celsius (°C)") { Checked = !_settings.UseFahrenheit };
+        _fItem = new ToolStripMenuItem("Fahrenheit (°F)") { Checked = _settings.UseFahrenheit };
+        _cItem.Click += (_, _) =>
         {
             _settings.UseFahrenheit = false;
-            cItem.Checked = true;
-            fItem.Checked = false;
             _settings.Save();
             SampleAndRefresh();
         };
-        fItem.Click += (_, _) =>
+        _fItem.Click += (_, _) =>
         {
             _settings.UseFahrenheit = true;
-            cItem.Checked = false;
-            fItem.Checked = true;
             _settings.Save();
             SampleAndRefresh();
         };
-        unitMenu.DropDownItems.Add(cItem);
-        unitMenu.DropDownItems.Add(fItem);
+        unitMenu.DropDownItems.Add(_cItem);
+        unitMenu.DropDownItems.Add(_fItem);
         menu.Items.Add(unitMenu);
+
+        menu.Opening += (_, _) => SyncMenuChecks();
 
         menu.Items.Add(new ToolStripSeparator());
 
@@ -272,12 +280,10 @@ public sealed class TrayAppContext : ApplicationContext
 
     private void AddModeItem(ToolStripMenuItem parent, string label, TrayDisplayMode mode)
     {
-        var item = new ToolStripMenuItem(label) { Checked = _settings.TrayMode == mode };
+        var item = new ToolStripMenuItem(label) { Tag = mode, Checked = _settings.TrayMode == mode };
         item.Click += (_, _) =>
         {
-            _settings.TrayMode = mode;
-            foreach (ToolStripMenuItem sibling in parent.DropDownItems) sibling.Checked = false;
-            item.Checked = true;
+            _settings.SetTrayPreset(mode);
             _settings.Save();
             SampleAndRefresh();
         };
@@ -286,16 +292,51 @@ public sealed class TrayAppContext : ApplicationContext
 
     private void AddPollItem(ToolStripMenuItem parent, string label, int intervalMs)
     {
-        var item = new ToolStripMenuItem(label) { Checked = _settings.PollIntervalMs == intervalMs };
+        var item = new ToolStripMenuItem(label) { Tag = intervalMs, Checked = _settings.PollIntervalMs == intervalMs };
         item.Click += (_, _) =>
         {
             _settings.PollIntervalMs = intervalMs;
             _timer.Interval = intervalMs;
-            foreach (ToolStripMenuItem sibling in parent.DropDownItems) sibling.Checked = false;
-            item.Checked = true;
             _settings.Save();
         };
         parent.DropDownItems.Add(item);
+    }
+
+    private void SyncMenuChecks()
+    {
+        bool isPreset = !_settings.TrayTopMetric.HasValue && !_settings.TrayBottomMetric.HasValue;
+        foreach (ToolStripMenuItem item in _modeMenu.DropDownItems)
+            item.Checked = isPreset && item.Tag is TrayDisplayMode m && m == _settings.TrayMode;
+
+        foreach (ToolStripMenuItem item in _pollMenu.DropDownItems)
+            item.Checked = item.Tag is int ms && ms == _settings.PollIntervalMs;
+
+        _smoothingItem.Checked = _settings.SmoothingEnabled;
+        _cItem.Checked = !_settings.UseFahrenheit;
+        _fItem.Checked = _settings.UseFahrenheit;
+        _autostartItem.Checked = StartupManager.IsSilentAutostartEnabled();
+    }
+
+    private void OpenSettingsDialog()
+    {
+        if (_settingsForm is { IsDisposed: false })
+        {
+            _settingsForm.Show();
+            _settingsForm.Activate();
+            return;
+        }
+
+        _settingsForm = new SettingsForm(
+            _settings,
+            _isElevated,
+            () =>
+            {
+                _timer.Interval = _settings.PollIntervalMs;
+                SampleAndRefresh();
+            },
+            RestartAsAdmin);
+        _settingsForm.Show();
+        _settingsForm.Activate();
     }
 
     private void ResetMinMax()

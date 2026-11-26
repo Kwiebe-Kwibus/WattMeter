@@ -195,9 +195,30 @@ public sealed class PowerMathTests
     }
 
     [Fact]
-    public void AppVersion_Reflects040()
+    public void AppVersion_Reflects050()
     {
-        Assert.Equal("0.4.0", FlyoutForm.AppVersion);
+        Assert.Equal("0.5.0", FlyoutForm.AppVersion);
+    }
+
+    [Fact]
+    public void Settings_SupportsCustomTopBottomTrayMetricsAndLegacyPresets()
+    {
+        var s = new AppSettings { TrayMode = TrayDisplayMode.WallAndCpuTemp };
+        Assert.Equal((TrayMetric.WallWatts, TrayMetric.CpuTemp), s.GetEffectiveTrayMetrics());
+
+        s.SetTrayMetrics(TrayMetric.CpuWatts, TrayMetric.BatteryPercent);
+        Assert.Equal((TrayMetric.CpuWatts, TrayMetric.BatteryPercent), s.GetEffectiveTrayMetrics());
+
+        s.SetTrayPreset(TrayDisplayMode.GpuPowerAndTemp);
+        Assert.Equal((TrayMetric.GpuWatts, TrayMetric.GpuTemp), s.GetEffectiveTrayMetrics());
+    }
+
+    [Fact]
+    public void FlyoutDeactivateDebounce_PreventsImmediateReopenOnTrayClick()
+    {
+        var t0 = new DateTime(2026, 11, 27, 0, 0, 0, DateTimeKind.Utc);
+        Assert.True(FlyoutForm.ShouldSuppressToggleAfterDeactivate(t0, t0.AddMilliseconds(80)));
+        Assert.False(FlyoutForm.ShouldSuppressToggleAfterDeactivate(t0, t0.AddMilliseconds(400)));
     }
 
     [Fact]

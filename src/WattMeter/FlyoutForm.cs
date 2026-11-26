@@ -16,6 +16,7 @@ public sealed class FlyoutForm : Form
     private Dictionary<string, MetricHistory> _histories = [];
     private readonly Action _onResetStats;
     private readonly Action _onOpenSettings;
+    private DateTime _lastDeactivatedUtc = DateTime.MinValue;
 
     private RectangleF _resetRect;
     private RectangleF _settingsRect;
@@ -50,7 +51,11 @@ public sealed class FlyoutForm : Form
         Width = (int)Math.Round(450 * s);
         Height = (int)Math.Round(430 * s);
 
-        Deactivate += (_, _) => Hide();
+        Deactivate += (_, _) =>
+        {
+            _lastDeactivatedUtc = DateTime.UtcNow;
+            Hide();
+        };
         MouseClick += OnFormMouseClick;
         KeyPreview = true;
         KeyDown += (_, e) => { if (e.KeyCode == Keys.Escape) Hide(); };
@@ -92,6 +97,9 @@ public sealed class FlyoutForm : Form
         if (Visible) Invalidate();
     }
 
+    internal static bool ShouldSuppressToggleAfterDeactivate(DateTime lastDeactivatedUtc, DateTime nowUtc) =>
+        (nowUtc - lastDeactivatedUtc).TotalMilliseconds < 350;
+
     public void ToggleNearTaskbar()
     {
         if (Visible)
@@ -99,6 +107,9 @@ public sealed class FlyoutForm : Form
             Hide();
             return;
         }
+        if (ShouldSuppressToggleAfterDeactivate(_lastDeactivatedUtc, DateTime.UtcNow))
+            return;
+
         PositionNearTaskbar();
         Show();
         Activate();
@@ -304,11 +315,11 @@ public sealed class FlyoutForm : Form
         float btnGap = 5 * s;
 
         float closeW = Math.Max(24 * s, g.MeasureString("✕", btnFont).Width + 10 * s);
-        float jsonW = Math.Max(44 * s, g.MeasureString("JSON", btnFont).Width + 14 * s);
+        float settingsW = Math.Max(58 * s, g.MeasureString("Settings", btnFont).Width + 14 * s);
         float resetW = Math.Max(48 * s, g.MeasureString("Reset", btnFont).Width + 14 * s);
 
         _closeRect = new RectangleF(Width - 12 * s - closeW, btnY, closeW, btnH);
-        _settingsRect = new RectangleF(_closeRect.Left - btnGap - jsonW, btnY, jsonW, btnH);
+        _settingsRect = new RectangleF(_closeRect.Left - btnGap - settingsW, btnY, settingsW, btnH);
         _resetRect = new RectangleF(_settingsRect.Left - btnGap - resetW, btnY, resetW, btnH);
 
         float pillX = titleX + titleSz.Width + 6 * s;
@@ -317,7 +328,7 @@ public sealed class FlyoutForm : Form
             DrawPill(g, s, modeLabel, badgeFont, modeColor, pillX, 16 * s, maxPillW);
 
         DrawTextButton(g, s, _resetRect, "Reset", btnFont);
-        DrawTextButton(g, s, _settingsRect, "JSON", btnFont);
+        DrawTextButton(g, s, _settingsRect, "Settings", btnFont);
         DrawTextButton(g, s, _closeRect, "✕", btnFont);
     }
 

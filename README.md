@@ -4,7 +4,8 @@ A lightweight Windows system tray utility for monitoring **CPU**, **iGPU**, **dG
 
 ## Features
 
-- **Dynamic 2-Line Tray Icon**: Displays real-time wattage (top) and temperature (bottom), color-coded by thermal and charging state. Switchable headline metrics via right-click menu.
+- **Dynamic 2-Line Tray Icon**: Displays real-time wattage (top) and temperature (bottom), color-coded by thermal and charging state. Customize top and bottom tray metrics independently from **Settings** or switch presets via right-click menu.
+- **Settings Window**: Click **Settings** in the flyout (or right-click the tray icon) to toggle silent Windows autostart, pick custom top/bottom tray icon metrics, adjust polling/smoothing/°C-°F, and tune wall power efficiency or base watts.
 - **Expanded Dark Flyout Card** (left-click tray icon):
   - **CPU**: Package power (`W`) and temperature (`°C`/`°F`), 60s sparkline, and session Min / Avg / Max.
   - **iGPU & dGPU**: Automatic detection for Intel Core Ultra / Arc, AMD Ryzen / Radeon iGPUs, and NVIDIA / AMD / Intel discrete GPUs (ignoring virtual display adapters); dGPU row appears automatically when present.
