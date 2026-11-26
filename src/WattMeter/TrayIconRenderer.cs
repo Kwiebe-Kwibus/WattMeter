@@ -9,7 +9,6 @@ public sealed class TrayIconRenderer : IDisposable
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool DestroyIcon(IntPtr hIcon);
 
-    private IntPtr _currentHandle = IntPtr.Zero;
     private Icon? _currentIcon;
 
     public Icon Render(TelemetrySnapshot snap, AppSettings settings)
@@ -19,45 +18,60 @@ public sealed class TrayIconRenderer : IDisposable
 
         const int size = 32;
         using var bmp = new Bitmap(size, size);
+        bmp.SetResolution(96f, 96f);
+
         using var g = Graphics.FromImage(bmp);
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
         g.Clear(Color.Transparent);
 
-        // Dark pill background with subtle status border
-        using var bgBrush = new SolidBrush(Color.FromArgb(235, 22, 24, 31));
+        using var bgBrush = new SolidBrush(Color.FromArgb(240, 22, 24, 31));
         using var borderPen = new Pen(GetAccentBorder(snap), 1.5f);
-        using var path = CreateRoundedRect(new RectangleF(0.5f, 0.5f, size - 1.5f, size - 1.5f), 6f);
+        using var path = CreateRoundedRect(new RectangleF(0.5f, 0.5f, size - 1.5f, size - 1.5f), 5f);
         g.FillPath(bgBrush, path);
         g.DrawPath(borderPen, path);
 
-        using var font = new Font("Segoe UI", topText.Length > 3 || bottomText.Length > 3 ? 8.2f : 9.2f, FontStyle.Bold, GraphicsUnit.Point);
-        using var sf = new StringFormat
-        {
-            Alignment = StringAlignment.Center,
-            LineAlignment = StringAlignment.Center,
-            FormatFlags = StringFormatFlags.NoWrap
-        };
-
-        using var topBrush = new SolidBrush(topColor);
-        using var bottomBrush = new SolidBrush(bottomColor);
-
-        g.DrawString(topText, font, topBrush, new RectangleF(0, 1, size, 15), sf);
-        g.DrawString(bottomText, font, bottomBrush, new RectangleF(0, 15, size, 16), sf);
+        DrawFittedLine(g, topText, topColor, new RectangleF(1f, 2f, size - 2f, 14f));
+        DrawFittedLine(g, bottomText, bottomColor, new RectangleF(1f, 16f, size - 2f, 14f));
 
         IntPtr hIcon = bmp.GetHicon();
         Icon newIcon = (Icon)Icon.FromHandle(hIcon).Clone();
         DestroyIcon(hIcon);
 
         _currentIcon?.Dispose();
-        if (_currentHandle != IntPtr.Zero)
-        {
-            DestroyIcon(_currentHandle);
-            _currentHandle = IntPtr.Zero;
-        }
-
         _currentIcon = newIcon;
         return newIcon;
+    }
+
+    internal static float ComputeFittedPixelSize(Graphics g, string text, float maxWidth, float startPx = 12.5f, float minPx = 7.5f)
+    {
+        using var sf = StringFormat.GenericTypographic;
+        sf.FormatFlags |= StringFormatFlags.NoWrap;
+
+        float px = startPx;
+        while (px > minPx)
+        {
+            using var probeFont = new Font("Segoe UI", px, FontStyle.Bold, GraphicsUnit.Pixel);
+            SizeF sz = g.MeasureString(text, probeFont, 1000, sf);
+            if (sz.Width <= maxWidth)
+                return px;
+            px -= 0.5f;
+        }
+        return minPx;
+    }
+
+    private static void DrawFittedLine(Graphics g, string text, Color color, RectangleF box)
+    {
+        float px = ComputeFittedPixelSize(g, text, box.Width - 1f);
+        using var font = new Font("Segoe UI", px, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var brush = new SolidBrush(color);
+        using var sf = new StringFormat(StringFormat.GenericTypographic)
+        {
+            Alignment = StringAlignment.Center,
+            LineAlignment = StringAlignment.Center,
+            FormatFlags = StringFormatFlags.NoWrap
+        };
+        g.DrawString(text, font, brush, box, sf);
     }
 
     private static (string Text, Color Color) GetTopMetric(TelemetrySnapshot snap, TrayDisplayMode mode)
@@ -81,7 +95,7 @@ public sealed class TrayIconRenderer : IDisposable
         }
 
         double rounded = Math.Round(watts.Value);
-        string text = rounded >= 100 ? $"{rounded:F0}" : $"{rounded:F0}W";
+        string text = $"{rounded:F0}W";
         Color color = mode == TrayDisplayMode.WallAndCpuTemp && snap.WallPowerIsEstimated
             ? Color.FromArgb(250, 204, 21)
             : Color.FromArgb(226, 232, 240);
@@ -139,10 +153,5 @@ public sealed class TrayIconRenderer : IDisposable
     {
         _currentIcon?.Dispose();
         _currentIcon = null;
-        if (_currentHandle != IntPtr.Zero)
-        {
-            DestroyIcon(_currentHandle);
-            _currentHandle = IntPtr.Zero;
-        }
     }
 }

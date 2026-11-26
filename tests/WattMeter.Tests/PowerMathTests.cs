@@ -195,8 +195,30 @@ public sealed class PowerMathTests
     }
 
     [Fact]
-    public void AppVersion_Reflects030()
+    public void AppVersion_Reflects040()
     {
-        Assert.Equal("0.3.0", FlyoutForm.AppVersion);
+        Assert.Equal("0.4.0", FlyoutForm.AppVersion);
+    }
+
+    [Fact]
+    public void TrayIconRenderer_FitsLongWattageAndTempStringsInside32Px()
+    {
+        using var bmp = new System.Drawing.Bitmap(32, 32);
+        bmp.SetResolution(96f, 96f);
+        using var g = System.Drawing.Graphics.FromImage(bmp);
+
+        foreach (string label in new[] { "24W", "125W", "-18W", "+45W", "72°", "105°" })
+        {
+            float px = TrayIconRenderer.ComputeFittedPixelSize(g, label, 29f);
+            using var font = new System.Drawing.Font("Segoe UI", px, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Pixel);
+            var sz = g.MeasureString(label, font, 1000, System.Drawing.StringFormat.GenericTypographic);
+            Assert.True(sz.Width <= 30f, $"Label '{label}' measured {sz.Width}px wide at {px}px");
+        }
+
+        using var renderer = new TrayIconRenderer();
+        var snap = new TelemetrySnapshot { TotalSystemPowerW = 24.4, CpuTempC = 72.0 };
+        using var icon = renderer.Render(snap, new AppSettings());
+        Assert.Equal(32, icon.Width);
+        Assert.Equal(32, icon.Height);
     }
 }
