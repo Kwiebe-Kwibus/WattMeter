@@ -18,10 +18,13 @@ public sealed class AppSettings
     public bool SmoothingEnabled { get; set; } = true;
     public bool UseFahrenheit { get; set; } = false;
     public double AdapterEfficiency { get; set; } = 0.88;
-    public double RestOfSystemWatts { get; set; } = 8.0;
+    public double? RestOfSystemWatts { get; set; } = null;
 
     [JsonConverter(typeof(JsonStringEnumConverter))]
     public TrayDisplayMode TrayMode { get; set; } = TrayDisplayMode.SystemAndCpuTemp;
+
+    public double EffectiveRestOfSystemWatts(bool hasBattery) =>
+        PowerCalculator.ResolveRestOfSystemWatts(RestOfSystemWatts, hasBattery);
 
     public static string SettingsDirectory =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "WattMeter");
@@ -62,7 +65,8 @@ public sealed class AppSettings
     {
         PollIntervalMs = PollIntervalMs is 1000 or 2000 or 5000 ? PollIntervalMs : 2000;
         AdapterEfficiency = Math.Clamp(AdapterEfficiency, 0.50, 1.00);
-        RestOfSystemWatts = Math.Clamp(RestOfSystemWatts, 0.0, 100.0);
+        if (RestOfSystemWatts.HasValue)
+            RestOfSystemWatts = Math.Clamp(RestOfSystemWatts.Value, 0.0, 150.0);
     }
 
     public void Save()

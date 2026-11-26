@@ -64,9 +64,9 @@ public sealed class FlyoutForm : Form
         _settings = settings;
         _histories = histories;
 
-        int cards = 3 + (snap.IgpuName is not null || snap.IgpuPowerW.HasValue || snap.IgpuTempC.HasValue ? 1 : 0)
+        int cards = 2 + (snap.HasBattery ? 1 : 0)
+                      + (snap.IgpuName is not null || snap.IgpuPowerW.HasValue || snap.IgpuTempC.HasValue ? 1 : 0)
                       + (snap.DgpuName is not null || snap.DgpuPowerW.HasValue || snap.DgpuTempC.HasValue ? 1 : 0);
-        // Header (50) + cards * 78 + spacing + footer (34)
         int targetHeight = 56 + cards * 84 + 34;
         if (Height != targetHeight)
         {
@@ -188,52 +188,57 @@ public sealed class FlyoutForm : Form
             y += cardH + gap;
         }
 
-        // 4. Battery
-        string battSub = !_snap.HasBattery
-            ? "No battery detected"
-            : _snap.IsCharging == true
+        // 4. Battery (only on laptops / UPS-equipped systems)
+        if (_snap.HasBattery)
+        {
+            string battSub = _snap.IsCharging == true
                 ? $"Charging · {FormatBattMeta(_snap)}"
                 : _snap.IsDischarging == true
                     ? $"Draining · {FormatBattMeta(_snap)}"
                     : $"Idle · {FormatBattMeta(_snap)}";
-        string battVal = _snap.HasBattery
-            ? PowerCalculator.FormatWatts(_snap.BatteryPowerW, signed: true)
-            : "N/A";
-        string battBadge = _snap.HasBattery && _snap.BatteryChargePercent.HasValue
-            ? $"{_snap.BatteryChargePercent.Value:F0}%"
-            : "";
-        Color battColor = _snap.IsCharging == true
-            ? Color.FromArgb(74, 222, 128)
-            : _snap.IsDischarging == true
-                ? Color.FromArgb(96, 165, 250)
-                : TextMuted;
+            string battVal = PowerCalculator.FormatWatts(_snap.BatteryPowerW, signed: true);
+            string battBadge = _snap.BatteryChargePercent.HasValue
+                ? $"{_snap.BatteryChargePercent.Value:F0}%"
+                : "";
+            Color battColor = _snap.IsCharging == true
+                ? Color.FromArgb(74, 222, 128)
+                : _snap.IsDischarging == true
+                    ? Color.FromArgb(96, 165, 250)
+                    : TextMuted;
 
-        DrawMetricCard(
-            g, y, cardH,
-            "Battery",
-            battSub,
-            battVal,
-            battBadge,
-            battColor,
-            _histories.GetValueOrDefault("battAbsW"),
-            battColor,
-            null,
-            isWatts: true);
-        y += cardH + gap;
+            DrawMetricCard(
+                g, y, cardH,
+                "Battery",
+                battSub,
+                battVal,
+                battBadge,
+                battColor,
+                _histories.GetValueOrDefault("battAbsW"),
+                battColor,
+                null,
+                isWatts: true);
+            y += cardH + gap;
+        }
 
         // 5. Wall Power
+        double restBase = _settings.EffectiveRestOfSystemWatts(_snap.HasBattery);
+        string wallPrefix = !_snap.HasBattery ? "Desktop · " : "";
         string wallSub = _snap.PowerOnline == false
             ? "Unplugged (Running on battery)"
             : _snap.WallPowerIsEstimated
-                ? $"Est. @ {_settings.AdapterEfficiency:P0} eff · +{_settings.RestOfSystemWatts:F0}W base"
+                ? $"{wallPrefix}Est. @ {_settings.AdapterEfficiency:P0} eff · +{restBase:F0}W base"
                 : _snap.HardwareWallPowerW.HasValue
                     ? "Hardware ACPI Power Meter"
                     : "Plugged in";
         string wallVal = _snap.PowerOnline == false
             ? "0.0 W"
             : PowerCalculator.FormatWatts(_snap.WallPowerW, estimated: _snap.WallPowerIsEstimated);
-        string wallBadge = _snap.PowerOnline == true ? "AC" : _snap.PowerOnline == false ? "BAT" : "";
-        Color wallBadgeColor = _snap.PowerOnline == true ? Color.FromArgb(250, 204, 21) : TextMuted;
+        string wallBadge = _snap.PowerOnline == true || !_snap.HasBattery
+            ? "AC"
+            : _snap.PowerOnline == false ? "BAT" : "";
+        Color wallBadgeColor = _snap.PowerOnline == true || !_snap.HasBattery
+            ? Color.FromArgb(250, 204, 21)
+            : TextMuted;
 
         DrawMetricCard(
             g, y, cardH,
@@ -257,12 +262,16 @@ public sealed class FlyoutForm : Form
         using var btnFont = new Font("Segoe UI", 8.5f, FontStyle.Regular);
         using var titleBrush = new SolidBrush(TextPrimary);
 
-        g.DrawString("WattMeter", titleFont, titleBrush, 14, 14);
+        g.DrawString("WattMeter v0.2", titleFont, titleBrush, 14, 14);
 
-        bool elevated = _snap?.IsElevated == true && _snap.LibreHardwareActive;
-        string modeLabel = elevated ? "FULL SENSORS" : "WMI FALLBACK";
-        Color modeColor = elevated ? Color.FromArgb(74, 222, 128) : Color.FromArgb(251, 191, 36);
-        DrawPill(g, modeLabel, badgeFont, modeColor, 108, 16);
+        bool hasCpuSensors = _snap?.CpuPowerW.HasValue == true || _snap?.CpuTempC.HasValue == true;
+        string modeLabel = _snap?.LibreHardwareActive == true
+            ? (hasCpuSensors ? "FULL SENSORS" : "GPU SENSORS")
+            : "WMI FALLBACK";
+        Color modeColor = _snap?.LibreHardwareActive == true
+            ? (hasCpuSensors ? Color.FromArgb(74, 222, 128) : Color.FromArgb(96, 165, 250))
+            : Color.FromArgb(251, 191, 36);
+        DrawPill(g, modeLabel, badgeFont, modeColor, 134, 16);
 
         _resetRect = new Rectangle(Width - 134, 14, 54, 24);
         _settingsRect = new Rectangle(Width - 76, 14, 42, 24);

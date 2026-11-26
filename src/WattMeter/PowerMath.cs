@@ -37,6 +37,9 @@ public sealed record TelemetrySnapshot
 
 public static class PowerCalculator
 {
+    public static double ResolveRestOfSystemWatts(double? configuredWatts, bool hasBattery) =>
+        configuredWatts.HasValue ? Math.Clamp(configuredWatts.Value, 0.0, 150.0) : (hasBattery ? 8.0 : 25.0);
+
     public static (double? WallPowerW, bool IsEstimated, double? TotalSystemPowerW) ComputeWallAndSystemPower(
         bool? powerOnline,
         double? cpuPackageW,
@@ -79,7 +82,12 @@ public static class PowerCalculator
             return (null, false, null);
         }
 
-        // Desktop or unknown AC status (no battery): estimate directly from CPU + dGPU + base if available.
+        // Desktop or unknown AC status (no battery): use hardware meter if present, else estimate CPU + dGPU + base.
+        if (hardwareMeterW is > 0)
+        {
+            return (hardwareMeterW.Value, false, hardwareMeterW.Value);
+        }
+
         if (cpuPackageW.HasValue || dgpuW.HasValue)
         {
             double dcSystem = (cpuPackageW ?? 0.0) + (dgpuW ?? 0.0) + safeRest;

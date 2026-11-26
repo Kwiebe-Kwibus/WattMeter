@@ -152,6 +152,10 @@ public sealed class TrayAppContext : ApplicationContext
             string pct = s.BatteryChargePercent.HasValue ? $"{s.BatteryChargePercent.Value:F0}%" : "";
             lines.Add($"Bat: {PowerCalculator.FormatWatts(s.BatteryPowerW, signed: true)} {pct}".TrimEnd());
         }
+        else if (s.TotalSystemPowerW.HasValue)
+        {
+            lines.Add($"Sys: {PowerCalculator.FormatWatts(s.TotalSystemPowerW)}");
+        }
 
         string wall = s.PowerOnline == false
             ? "0W (Battery)"

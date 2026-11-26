@@ -1,4 +1,5 @@
 using System.Management;
+using System.Text.RegularExpressions;
 using LibreHardwareMonitor.Hardware;
 
 namespace WattMeter;
@@ -51,11 +52,17 @@ public sealed class SensorMonitor : IDisposable
 
         try
         {
-            using var gpuSearcher = new ManagementObjectSearcher("SELECT Name FROM Win32_VideoController");
+            using var gpuSearcher = new ManagementObjectSearcher("SELECT Name, PNPDeviceID FROM Win32_VideoController");
             foreach (ManagementObject obj in gpuSearcher.Get())
             {
                 string? name = obj["Name"]?.ToString()?.Trim();
+                string? pnpId = obj["PNPDeviceID"]?.ToString();
                 if (string.IsNullOrWhiteSpace(name)) continue;
+
+                // Ignore virtual/software display adapters (Parsec, RDP, Microsoft Basic Display, etc.)
+                if (string.IsNullOrWhiteSpace(pnpId) || !pnpId.StartsWith("PCI\\", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
                 if (IsLikelyDiscreteGpu(name))
                     _cachedDgpuName ??= name;
                 else
@@ -92,21 +99,28 @@ public sealed class SensorMonitor : IDisposable
                 foreach (IHardware hw in _computer.Hardware)
                 {
                     hw.Update();
+                    foreach (IHardware sub in hw.SubHardware) sub.Update();
 
                     switch (hw.HardwareType)
                     {
                         case HardwareType.Cpu:
                             cpuName = string.IsNullOrWhiteSpace(hw.Name) ? cpuName : hw.Name;
-                            cpuPowerW = PickSensor(hw, SensorType.Power, "CPU Package", "Package", "CPU Cores");
-                            cpuTempC = PickSensor(hw, SensorType.Temperature, "CPU Package", "Core (Tctl/Tdie)", "Core Max", "CPU Core", "Core Average")
-                                       ?? MaxSensor(hw, SensorType.Temperature);
-                            cpuIntegratedGpuPowerW = PickSensor(hw, SensorType.Power, "CPU Graphics", "GT", "iGPU");
+                            cpuPowerW = PickSensor(hw, SensorType.Power,
+                                "CPU Package", "Package", "PPT", "CPU Cores", "Cores (SMU)");
+                            cpuTempC = PickSensor(hw, SensorType.Temperature,
+                                "CPU Package", "Core (Tctl/Tdie)", "Tctl/Tdie", "CPU (Tctl/Tdie)",
+                                "CCD1 (Tdie)", "Core Max", "CPU Core", "Core Average")
+                                ?? MaxSensor(hw, SensorType.Temperature);
+                            cpuIntegratedGpuPowerW = PickSensor(hw, SensorType.Power,
+                                "CPU Graphics", "GFX", "Integrated Graphics", "iGPU", "GT");
                             break;
 
                         case HardwareType.GpuNvidia:
                             dgpuName = hw.Name;
-                            dgpuPowerW = PickSensor(hw, SensorType.Power, "GPU Package", "GPU Power", "Total Board Power", "GPU Core");
-                            dgpuTempC = PickSensor(hw, SensorType.Temperature, "GPU Core", "GPU Hot Spot", "GPU Temperature");
+                            dgpuPowerW = PickSensor(hw, SensorType.Power,
+                                "GPU Package", "GPU Power", "Total Board Power", "GPU Core");
+                            dgpuTempC = PickSensor(hw, SensorType.Temperature,
+                                "GPU Core", "GPU Temperature", "GPU Hot Spot");
                             break;
 
                         case HardwareType.GpuIntel:
@@ -115,8 +129,10 @@ public sealed class SensorMonitor : IDisposable
                                 ? IsLikelyDiscreteAmd(hw.Name)
                                 : IsLikelyDiscreteIntel(hw.Name);
 
-                            double? gp = PickSensor(hw, SensorType.Power, "GPU Package", "GPU Power", "GPU Core", "GPU PPT", "Total Board Power");
-                            double? gt = PickSensor(hw, SensorType.Temperature, "GPU Core", "GPU Temperature", "GPU VR", "GPU Hot Spot");
+                            double? gp = PickSensor(hw, SensorType.Power,
+                                "GPU Package", "GPU Power", "GPU PPT", "GPU Core", "GPU SoC", "Total Board Power");
+                            double? gt = PickSensor(hw, SensorType.Temperature,
+                                "GPU Core", "GPU Edge", "GPU Temperature", "GPU Hot Spot", "GPU VR");
 
                             if (isDiscrete)
                             {
@@ -136,9 +152,9 @@ public sealed class SensorMonitor : IDisposable
                             lhmBatteryChargePct ??= PickSensor(hw, SensorType.Level, "Charge Level");
                             double? chargeRate = PickSensor(hw, SensorType.Power, "Charge Rate");
                             double? dischargeRate = PickSensor(hw, SensorType.Power, "Discharge Rate");
-                            if (chargeRate is > 0)
+                            if (chargeRate is > 0 and < 500)
                                 lhmBatterySignedW = chargeRate.Value;
-                            else if (dischargeRate is > 0)
+                            else if (dischargeRate is > 0 and < 500)
                                 lhmBatterySignedW = -dischargeRate.Value;
                             break;
                     }
@@ -150,7 +166,7 @@ public sealed class SensorMonitor : IDisposable
             }
         }
 
-        // Intel Core Ultra / mobile RAPL frequently exposes GT/iGPU power under the CPU node as "CPU Graphics".
+        // Intel Core Ultra & AMD Ryzen APU RAPL/SMU often expose iGPU power under the CPU node.
         if (!igpuPowerW.HasValue && cpuIntegratedGpuPowerW.HasValue && !string.IsNullOrWhiteSpace(igpuName))
         {
             igpuPowerW = cpuIntegratedGpuPowerW;
@@ -174,6 +190,7 @@ public sealed class SensorMonitor : IDisposable
             dischargeRateW);
 
         double? hwWallW = ReadHardwarePowerMeterW();
+        double restWatts = settings.EffectiveRestOfSystemWatts(hasBattery);
 
         var (wallW, wallEstimated, systemW) = PowerCalculator.ComputeWallAndSystemPower(
             wmiBattery.PowerOnline,
@@ -181,14 +198,14 @@ public sealed class SensorMonitor : IDisposable
             dgpuPowerW,
             batterySignedW,
             hwWallW,
-            settings.RestOfSystemWatts,
+            restWatts,
             settings.AdapterEfficiency);
 
         return new TelemetrySnapshot
         {
             Timestamp = DateTime.UtcNow,
             IsElevated = _isElevated,
-            LibreHardwareActive = _lhmOpened && (cpuPowerW.HasValue || cpuTempC.HasValue || igpuTempC.HasValue || dgpuTempC.HasValue),
+            LibreHardwareActive = _lhmOpened && (cpuPowerW.HasValue || cpuTempC.HasValue || igpuTempC.HasValue || dgpuTempC.HasValue || dgpuPowerW.HasValue),
             CpuName = cpuName,
             CpuPowerW = cpuPowerW,
             CpuTempC = cpuTempC,
@@ -213,9 +230,26 @@ public sealed class SensorMonitor : IDisposable
         };
     }
 
+    private static IEnumerable<ISensor> EnumerateSensors(IHardware hw, SensorType type)
+    {
+        foreach (var s in hw.Sensors)
+        {
+            if (s.SensorType == type && s.Value.HasValue)
+                yield return s;
+        }
+        foreach (var sub in hw.SubHardware)
+        {
+            foreach (var s in sub.Sensors)
+            {
+                if (s.SensorType == type && s.Value.HasValue)
+                    yield return s;
+            }
+        }
+    }
+
     private static double? PickSensor(IHardware hw, SensorType type, params string[] preferredNames)
     {
-        var sensors = hw.Sensors.Where(s => s.SensorType == type && s.Value.HasValue).ToList();
+        var sensors = EnumerateSensors(hw, type).ToList();
         if (sensors.Count == 0) return null;
 
         foreach (string pref in preferredNames)
@@ -236,18 +270,15 @@ public sealed class SensorMonitor : IDisposable
     private static double? MaxSensor(IHardware hw, SensorType type)
     {
         float? max = null;
-        foreach (var s in hw.Sensors)
+        foreach (var s in EnumerateSensors(hw, type))
         {
-            if (s.SensorType == type && s.Value.HasValue)
-            {
-                if (!max.HasValue || s.Value.Value > max.Value)
-                    max = s.Value.Value;
-            }
+            if (s.Value is float val && (!max.HasValue || val > max.Value))
+                max = val;
         }
         return max;
     }
 
-    private static bool IsLikelyDiscreteGpu(string name)
+    internal static bool IsLikelyDiscreteGpu(string name)
     {
         if (name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase)) return true;
         if (name.Contains("AMD", StringComparison.OrdinalIgnoreCase) || name.Contains("Radeon", StringComparison.OrdinalIgnoreCase))
@@ -257,22 +288,29 @@ public sealed class SensorMonitor : IDisposable
         return false;
     }
 
-    private static bool IsLikelyDiscreteIntel(string name)
+    internal static bool IsLikelyDiscreteIntel(string name)
     {
-        // Discrete Intel Arc cards use A3xx/A5xx/A7xx or B5xx/B7xx; B390/B370/140V/Graphics/UHD/Iris are integrated.
-        return System.Text.RegularExpressions.Regex.IsMatch(
+        // Discrete Intel Arc cards use A3xx/A5xx/A7xx, B5xx/B7xx, or Arc Pro; B390/B370/140V/Graphics/UHD/Iris are integrated.
+        return Regex.IsMatch(
             name,
-            @"\b(A3[1578]0|A5[58]0|A7[57]0|B5[78]0|B7[57]0)\b",
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            @"\b(A3[1578]0|A5[58]0|A7[57]0|B5[78]0|B7[57]0|Pro\s+[AB]\d+)\b",
+            RegexOptions.IgnoreCase);
     }
 
-    private static bool IsLikelyDiscreteAmd(string name)
+    internal static bool IsLikelyDiscreteAmd(string name)
     {
-        if (name.Contains("Radeon RX", StringComparison.OrdinalIgnoreCase) ||
-            name.Contains("Radeon Pro", StringComparison.OrdinalIgnoreCase))
-            return true;
+        return Regex.IsMatch(
+            name,
+            @"\b(Radeon\s+(RX|Pro|VII|R9|R7|R5|HD)|Radeon\s+AI\s+PRO|FirePro|Vega\s+(56|64|Frontier))\b",
+            RegexOptions.IgnoreCase);
+    }
 
-        return false;
+    internal static double? SanitizeAcpiMilliValue(uint rawValue, uint maxRealisticMilli)
+    {
+        // ACPI _BST reports 0xFFFFFFFF for unknown values.
+        if (rawValue == 0 || rawValue >= 0xFFFFFF00 || rawValue > maxRealisticMilli)
+            return null;
+        return rawValue / 1000.0;
     }
 
     private readonly record struct WmiBatteryInfo(
@@ -306,18 +344,15 @@ public sealed class SensorMonitor : IDisposable
                 charging = obj["Charging"] as bool?;
                 discharging = obj["Discharging"] as bool?;
 
-                uint chargeRateMw = Convert.ToUInt32(obj["ChargeRate"] ?? 0);
-                uint dischargeRateMw = Convert.ToUInt32(obj["DischargeRate"] ?? 0);
-                uint voltageMv = Convert.ToUInt32(obj["Voltage"] ?? 0);
-                uint remMwh = Convert.ToUInt32(obj["RemainingCapacity"] ?? 0);
+                double? chargeW = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["ChargeRate"] ?? 0), 500_000);
+                double? dischargeW = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["DischargeRate"] ?? 0), 500_000);
+                voltageV = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["Voltage"] ?? 0), 50_000);
+                remainingWh = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["RemainingCapacity"] ?? 0), 500_000);
 
-                if (voltageMv > 0) voltageV = voltageMv / 1000.0;
-                if (remMwh > 0) remainingWh = remMwh / 1000.0;
-
-                if (charging == true && chargeRateMw > 0)
-                    signedW = chargeRateMw / 1000.0;
-                else if (discharging == true && dischargeRateMw > 0)
-                    signedW = -(dischargeRateMw / 1000.0);
+                if (charging == true && chargeW.HasValue)
+                    signedW = chargeW.Value;
+                else if (discharging == true && dischargeW.HasValue)
+                    signedW = -dischargeW.Value;
                 else
                     signedW = 0.0;
 
@@ -333,7 +368,7 @@ public sealed class SensorMonitor : IDisposable
             {
                 hasBattery = true;
                 if (obj["EstimatedChargeRemaining"] is not null)
-                    chargePct = Convert.ToDouble(obj["EstimatedChargeRemaining"]);
+                    chargePct = Math.Clamp(Convert.ToDouble(obj["EstimatedChargeRemaining"]), 0.0, 100.0);
                 break;
             }
         }
@@ -349,8 +384,8 @@ public sealed class SensorMonitor : IDisposable
             using var searcher = new ManagementObjectSearcher("root\\WMI", "SELECT FullChargedCapacity FROM BatteryFullChargedCapacity");
             foreach (ManagementObject obj in searcher.Get())
             {
-                uint fullMwh = Convert.ToUInt32(obj["FullChargedCapacity"] ?? 0);
-                if (fullMwh > 0) return fullMwh / 1000.0;
+                var fullWh = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["FullChargedCapacity"] ?? 0), 500_000);
+                if (fullWh.HasValue) return fullWh;
             }
         }
         catch { }
@@ -369,10 +404,9 @@ public sealed class SensorMonitor : IDisposable
                 double val = Convert.ToDouble(raw);
                 if (val <= 0) continue;
 
-                // Win32_PowerMeter UnitType: 0 = mW, 1 = W (default mW in ACPI PMI)
                 uint unitType = obj["UnitType"] is not null ? Convert.ToUInt32(obj["UnitType"]) : 0;
                 double watts = unitType == 1 ? val : val / 1000.0;
-                if (watts is > 0.5 and < 500.0) return watts;
+                if (watts is > 0.5 and < 2000.0) return watts;
             }
         }
         catch { }

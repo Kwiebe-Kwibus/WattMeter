@@ -7,10 +7,11 @@ A lightweight Windows system tray utility for monitoring **CPU**, **iGPU**, **dG
 - **Dynamic 2-Line Tray Icon**: Displays real-time wattage (top) and temperature (bottom), color-coded by thermal and charging state. Switchable headline metrics via right-click menu.
 - **Expanded Dark Flyout Card** (left-click tray icon):
   - **CPU**: Package power (`W`) and temperature (`°C`/`°F`), 60s sparkline, and session Min / Avg / Max.
-  - **iGPU & dGPU**: Automatic detection for Intel Arc/UHD, AMD Radeon, and NVIDIA GPUs; dGPU row appears automatically when present.
-  - **Battery**: Live signed drain (`-W`) or charge gain (`+W`), charge `%`, voltage, and remaining time ETA.
-  - **Wall Power**: Reads hardware ACPI/EMI `Win32_PowerMeter` when exposed and non-zero; otherwise estimates AC wall draw without double-counting iGPU power inside CPU Package:
+  - **iGPU & dGPU**: Automatic detection for Intel Core Ultra / Arc, AMD Ryzen / Radeon iGPUs, and NVIDIA / AMD / Intel discrete GPUs (ignoring virtual display adapters); dGPU row appears automatically when present.
+  - **Battery**: Shown automatically on laptops/UPS systems: live signed drain (`-W`) or charge gain (`+W`), charge `%`, voltage, and remaining time ETA.
+  - **Wall Power**: Reads hardware ACPI/EMI `Win32_PowerMeter` when exposed and non-zero; otherwise estimates AC wall draw without double-counting iGPU power inside Intel/AMD CPU Package:
     `~Wall W = (CPU Package W + dGPU W + RestOfSystemW + Battery Charge W) / AdapterEfficiency`
+    (`RestOfSystemWatts` defaults to `null` = auto `8W` on laptops / `25W` on desktops).
 - **Elevation & Autostart**: Prompts UAC on launch for full hardware sensors (`LibreHardwareMonitorLib`), falls back cleanly to WMI-only mode if UAC is declined (`--no-elevate`), and supports silent no-UAC startup via Windows Task Scheduler.
 
 ## Configuration
@@ -23,7 +24,7 @@ Settings are stored at `%AppData%\WattMeter\settings.json` (and can be opened di
   "SmoothingEnabled": true,
   "UseFahrenheit": false,
   "AdapterEfficiency": 0.88,
-  "RestOfSystemWatts": 8.0,
+  "RestOfSystemWatts": null,
   "TrayMode": "SystemAndCpuTemp"
 }
 ```

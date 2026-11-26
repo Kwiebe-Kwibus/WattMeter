@@ -126,4 +126,49 @@ public sealed class PowerMathTests
         Assert.Equal("+35.0 W", PowerCalculator.FormatWatts(35.0, signed: true));
         Assert.Equal("2h 15m", PowerCalculator.FormatEta(TimeSpan.FromMinutes(135)));
     }
+
+    [Fact]
+    public void Desktop_RyzenPlusNvidia_UsesDesktopRestBaseAndEstimatesWallPower()
+    {
+        double rest = PowerCalculator.ResolveRestOfSystemWatts(null, hasBattery: false);
+        Assert.Equal(25.0, rest);
+        Assert.Equal(8.0, PowerCalculator.ResolveRestOfSystemWatts(null, hasBattery: true));
+
+        // Ryzen CPU (65W) + NVIDIA dGPU (210W) + Desktop base (25W) = 300W DC / 0.88 = ~340.9W Wall
+        var (wallW, isEst, sysW) = PowerCalculator.ComputeWallAndSystemPower(
+            powerOnline: null,
+            cpuPackageW: 65.0,
+            dgpuW: 210.0,
+            batterySignedW: null,
+            hardwareMeterW: null,
+            restOfSystemW: rest,
+            adapterEfficiency: 0.88);
+
+        Assert.True(isEst);
+        Assert.Equal(300.0, sysW);
+        Assert.NotNull(wallW);
+        Assert.Equal(300.0 / 0.88, wallW!.Value, precision: 4);
+    }
+
+    [Theory]
+    [InlineData("NVIDIA GeForce RTX 4080", true)]
+    [InlineData("AMD Radeon RX 7900 XTX", true)]
+    [InlineData("Intel(R) Arc(TM) B580 Graphics", true)]
+    [InlineData("Intel(R) Arc(TM) B390 GPU", false)]
+    [InlineData("AMD Radeon(TM) Graphics", false)]
+    [InlineData("AMD Radeon 780M Graphics", false)]
+    [InlineData("Intel(R) UHD Graphics", false)]
+    public void GpuClassifier_DistinguishesIntegratedFromDiscrete(string gpuName, bool expectedDiscrete)
+    {
+        Assert.Equal(expectedDiscrete, SensorMonitor.IsLikelyDiscreteGpu(gpuName));
+    }
+
+    [Fact]
+    public void AcpiSentinelSanitizer_RejectsUnknownMaxUintAndOutOfRangeValues()
+    {
+        Assert.Null(SensorMonitor.SanitizeAcpiMilliValue(0xFFFFFFFF, 500_000));
+        Assert.Null(SensorMonitor.SanitizeAcpiMilliValue(0, 500_000));
+        Assert.Null(SensorMonitor.SanitizeAcpiMilliValue(900_000, 500_000));
+        Assert.Equal(15.25, SensorMonitor.SanitizeAcpiMilliValue(15_250, 500_000));
+    }
 }
