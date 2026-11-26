@@ -57,7 +57,7 @@ public sealed class TrayAppContext : ApplicationContext
         _notifyIcon = new NotifyIcon
         {
             Visible = true,
-            Text = "WattMeter — Initializing...",
+            Text = $"WattMeter v{FlyoutForm.AppVersion} — Initializing...",
             ContextMenuStrip = BuildContextMenu()
         };
 
@@ -170,7 +170,7 @@ public sealed class TrayAppContext : ApplicationContext
     {
         var menu = new ContextMenuStrip();
 
-        var openItem = new ToolStripMenuItem("Open WattMeter") { Font = new Font(menu.Font, FontStyle.Bold) };
+        var openItem = new ToolStripMenuItem($"Open WattMeter v{FlyoutForm.AppVersion}") { Font = new Font(menu.Font, FontStyle.Bold) };
         openItem.Click += (_, _) => _flyout.ShowNearTaskbar();
         menu.Items.Add(openItem);
         menu.Items.Add(new ToolStripSeparator());

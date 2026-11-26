@@ -11,6 +11,8 @@ namespace WattMeter;
 public sealed class SensorMonitor : IDisposable
 {
     private readonly Computer _computer;
+    private readonly IntelMsrReader _intelMsr = new();
+    private readonly IntelIgclReader _intelIgcl = new();
     private readonly bool _isElevated;
     private bool _lhmOpened;
     private string? _cachedCpuName;
@@ -175,6 +177,27 @@ public sealed class SensorMonitor : IDisposable
             }
         }
 
+        // Direct Intel MSR fallback for newer Intel CPUs (e.g., Core Ultra Panther Lake 0xCC) when LHM 0.9.6 lacks CPUID table entries.
+        if (cpuName.Contains("Intel", StringComparison.OrdinalIgnoreCase) && (!cpuPowerW.HasValue || !cpuTempC.HasValue))
+        {
+            if (_intelMsr.TryRead(out double? msrPkgW, out double? msrPp1W, out double? msrTempC))
+            {
+                cpuPowerW ??= msrPkgW;
+                cpuTempC ??= msrTempC;
+                cpuIntegratedGpuPowerW ??= msrPp1W;
+            }
+        }
+
+        // Direct Intel IGCL fallback for integrated Intel Arc/UHD GPUs (works even without elevation).
+        if (!string.IsNullOrWhiteSpace(igpuName) && igpuName.Contains("Intel", StringComparison.OrdinalIgnoreCase) && (!igpuPowerW.HasValue || !igpuTempC.HasValue))
+        {
+            if (_intelIgcl.TryRead(out double? igclPowerW, out double? igclTempC))
+            {
+                igpuPowerW ??= igclPowerW;
+                igpuTempC ??= igclTempC;
+            }
+        }
+
         // Intel Core Ultra & AMD Ryzen APU RAPL/SMU often expose iGPU power under the CPU node.
         if (!igpuPowerW.HasValue && cpuIntegratedGpuPowerW.HasValue && !string.IsNullOrWhiteSpace(igpuName))
         {
@@ -214,7 +237,7 @@ public sealed class SensorMonitor : IDisposable
         {
             Timestamp = DateTime.UtcNow,
             IsElevated = _isElevated,
-            LibreHardwareActive = _lhmOpened && (cpuPowerW.HasValue || cpuTempC.HasValue || igpuTempC.HasValue || dgpuTempC.HasValue || dgpuPowerW.HasValue),
+            LibreHardwareActive = cpuPowerW.HasValue || cpuTempC.HasValue || igpuPowerW.HasValue || igpuTempC.HasValue || dgpuTempC.HasValue || dgpuPowerW.HasValue,
             CpuName = cpuName,
             CpuPowerW = cpuPowerW,
             CpuTempC = cpuTempC,
@@ -472,6 +495,8 @@ public sealed class SensorMonitor : IDisposable
 
     public void Dispose()
     {
+        _intelMsr.Dispose();
+        _intelIgcl.Dispose();
         if (_lhmOpened)
         {
             try { _computer.Close(); } catch { }

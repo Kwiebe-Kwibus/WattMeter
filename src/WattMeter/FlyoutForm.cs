@@ -1,6 +1,7 @@
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Globalization;
+using System.Reflection;
 using System.Runtime.InteropServices;
 
 namespace WattMeter;
@@ -16,9 +17,9 @@ public sealed class FlyoutForm : Form
     private readonly Action _onResetStats;
     private readonly Action _onOpenSettings;
 
-    private Rectangle _resetRect;
-    private Rectangle _settingsRect;
-    private Rectangle _closeRect;
+    private RectangleF _resetRect;
+    private RectangleF _settingsRect;
+    private RectangleF _closeRect;
 
     private static readonly Color BgColor = Color.FromArgb(18, 21, 28);
     private static readonly Color CardColor = Color.FromArgb(26, 31, 42);
@@ -26,26 +27,36 @@ public sealed class FlyoutForm : Form
     private static readonly Color TextPrimary = Color.FromArgb(241, 245, 249);
     private static readonly Color TextMuted = Color.FromArgb(148, 163, 184);
 
+    public static string AppVersion =>
+        typeof(FlyoutForm).Assembly.GetName().Version is Version v
+            ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}"
+            : "0.3.0";
+
     public FlyoutForm(AppSettings settings, Action onResetStats, Action onOpenSettings)
     {
         _settings = settings;
         _onResetStats = onResetStats;
         _onOpenSettings = onOpenSettings;
 
+        AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         TopMost = true;
         DoubleBuffered = true;
         BackColor = BgColor;
         StartPosition = FormStartPosition.Manual;
-        Width = 410;
-        Height = 480;
+
+        float s = ScaleFactor;
+        Width = (int)Math.Round(450 * s);
+        Height = (int)Math.Round(430 * s);
 
         Deactivate += (_, _) => Hide();
         MouseClick += OnFormMouseClick;
         KeyPreview = true;
         KeyDown += (_, e) => { if (e.KeyCode == Keys.Escape) Hide(); };
     }
+
+    private float ScaleFactor => Math.Max(1.0f, DeviceDpi / 96f);
 
     protected override void OnHandleCreated(EventArgs e)
     {
@@ -64,12 +75,16 @@ public sealed class FlyoutForm : Form
         _settings = settings;
         _histories = histories;
 
+        float s = ScaleFactor;
         int cards = 2 + (snap.HasBattery ? 1 : 0)
                       + (snap.IgpuName is not null || snap.IgpuPowerW.HasValue || snap.IgpuTempC.HasValue ? 1 : 0)
                       + (snap.DgpuName is not null || snap.DgpuPowerW.HasValue || snap.DgpuTempC.HasValue ? 1 : 0);
-        int targetHeight = 56 + cards * 84 + 34;
-        if (Height != targetHeight)
+
+        int targetWidth = (int)Math.Round(450 * s);
+        int targetHeight = (int)Math.Round((56 + cards * 92 + 34) * s);
+        if (Width != targetWidth || Height != targetHeight)
         {
+            Width = targetWidth;
             Height = targetHeight;
             if (Visible) PositionNearTaskbar();
         }
@@ -100,9 +115,11 @@ public sealed class FlyoutForm : Form
 
     private void PositionNearTaskbar()
     {
+        float s = ScaleFactor;
+        int margin = (int)Math.Round(12 * s);
         Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
-        Left = Math.Max(wa.Left + 8, wa.Right - Width - 12);
-        Top = Math.Max(wa.Top + 8, wa.Bottom - Height - 12);
+        Left = Math.Max(wa.Left + 8, wa.Right - Width - margin);
+        Top = Math.Max(wa.Top + 8, wa.Bottom - Height - margin);
     }
 
     private void OnFormMouseClick(object? sender, MouseEventArgs e)
@@ -129,20 +146,21 @@ public sealed class FlyoutForm : Form
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
+        float s = ScaleFactor;
         using var borderPen = new Pen(BorderColor, 1f);
         g.DrawRectangle(borderPen, 0, 0, Width - 1, Height - 1);
 
-        DrawHeader(g);
+        DrawHeader(g, s);
 
         if (_snap is null) return;
 
-        int y = 54;
-        const int cardH = 76;
-        const int gap = 8;
+        float y = 54 * s;
+        float cardH = 84 * s;
+        float gap = 8 * s;
 
         // 1. CPU
         DrawMetricCard(
-            g, y, cardH,
+            g, s, y, cardH,
             "CPU",
             _snap.CpuName,
             PowerCalculator.FormatWatts(_snap.CpuPowerW),
@@ -158,7 +176,7 @@ public sealed class FlyoutForm : Form
         if (_snap.IgpuName is not null || _snap.IgpuPowerW.HasValue || _snap.IgpuTempC.HasValue)
         {
             DrawMetricCard(
-                g, y, cardH,
+                g, s, y, cardH,
                 "iGPU",
                 _snap.IgpuName ?? "Integrated GPU",
                 PowerCalculator.FormatWatts(_snap.IgpuPowerW),
@@ -175,7 +193,7 @@ public sealed class FlyoutForm : Form
         if (_snap.DgpuName is not null || _snap.DgpuPowerW.HasValue || _snap.DgpuTempC.HasValue)
         {
             DrawMetricCard(
-                g, y, cardH,
+                g, s, y, cardH,
                 "dGPU",
                 _snap.DgpuName ?? "Discrete GPU",
                 PowerCalculator.FormatWatts(_snap.DgpuPowerW),
@@ -207,7 +225,7 @@ public sealed class FlyoutForm : Form
                     : TextMuted;
 
             DrawMetricCard(
-                g, y, cardH,
+                g, s, y, cardH,
                 "Battery",
                 battSub,
                 battVal,
@@ -241,7 +259,7 @@ public sealed class FlyoutForm : Form
             : TextMuted;
 
         DrawMetricCard(
-            g, y, cardH,
+            g, s, y, cardH,
             "Wall Power",
             wallSub,
             wallVal,
@@ -252,40 +270,62 @@ public sealed class FlyoutForm : Form
             null,
             isWatts: true);
 
-        DrawFooter(g);
+        DrawFooter(g, s);
     }
 
-    private void DrawHeader(Graphics g)
+    private void DrawHeader(Graphics g, float s)
     {
-        using var titleFont = new Font("Segoe UI", 11f, FontStyle.Bold);
-        using var badgeFont = new Font("Segoe UI", 8f, FontStyle.Bold);
-        using var btnFont = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+        using var titleFont = new Font("Segoe UI", 10.5f, FontStyle.Bold);
+        using var badgeFont = new Font("Segoe UI", 7.2f, FontStyle.Bold);
+        using var btnFont = new Font("Segoe UI", 8.0f, FontStyle.Regular);
         using var titleBrush = new SolidBrush(TextPrimary);
 
-        g.DrawString("WattMeter v0.2", titleFont, titleBrush, 14, 14);
+        string title = $"WattMeter v{AppVersion}";
+        float titleX = 14 * s;
+        float titleY = 14 * s;
+        g.DrawString(title, titleFont, titleBrush, titleX, titleY);
+        SizeF titleSz = g.MeasureString(title, titleFont);
 
         bool hasCpuSensors = _snap?.CpuPowerW.HasValue == true || _snap?.CpuTempC.HasValue == true;
-        string modeLabel = _snap?.LibreHardwareActive == true
-            ? (hasCpuSensors ? "FULL SENSORS" : "GPU SENSORS")
-            : "WMI FALLBACK";
-        Color modeColor = _snap?.LibreHardwareActive == true
-            ? (hasCpuSensors ? Color.FromArgb(74, 222, 128) : Color.FromArgb(96, 165, 250))
-            : Color.FromArgb(251, 191, 36);
-        DrawPill(g, modeLabel, badgeFont, modeColor, 134, 16);
+        bool hasGpuSensors = _snap?.IgpuPowerW.HasValue == true || _snap?.IgpuTempC.HasValue == true || _snap?.DgpuPowerW.HasValue == true || _snap?.DgpuTempC.HasValue == true;
+        string modeLabel = (hasCpuSensors && hasGpuSensors) || (hasCpuSensors && _snap?.IgpuName is null && _snap?.DgpuName is null)
+            ? "FULL SENSORS"
+            : (hasCpuSensors || hasGpuSensors)
+                ? "PARTIAL SENSORS"
+                : "WMI FALLBACK";
+        Color modeColor = modeLabel == "FULL SENSORS"
+            ? Color.FromArgb(74, 222, 128)
+            : modeLabel == "PARTIAL SENSORS"
+                ? Color.FromArgb(96, 165, 250)
+                : Color.FromArgb(251, 191, 36);
 
-        _resetRect = new Rectangle(Width - 134, 14, 54, 24);
-        _settingsRect = new Rectangle(Width - 76, 14, 42, 24);
-        _closeRect = new Rectangle(Width - 30, 14, 20, 24);
+        float btnH = 24 * s;
+        float btnY = 13 * s;
+        float btnGap = 5 * s;
 
-        DrawTextButton(g, _resetRect, "Reset", btnFont);
-        DrawTextButton(g, _settingsRect, "JSON", btnFont);
-        DrawTextButton(g, _closeRect, "✕", btnFont);
+        float closeW = Math.Max(24 * s, g.MeasureString("✕", btnFont).Width + 10 * s);
+        float jsonW = Math.Max(44 * s, g.MeasureString("JSON", btnFont).Width + 14 * s);
+        float resetW = Math.Max(48 * s, g.MeasureString("Reset", btnFont).Width + 14 * s);
+
+        _closeRect = new RectangleF(Width - 12 * s - closeW, btnY, closeW, btnH);
+        _settingsRect = new RectangleF(_closeRect.Left - btnGap - jsonW, btnY, jsonW, btnH);
+        _resetRect = new RectangleF(_settingsRect.Left - btnGap - resetW, btnY, resetW, btnH);
+
+        float pillX = titleX + titleSz.Width + 6 * s;
+        float maxPillW = _resetRect.Left - pillX - 6 * s;
+        if (maxPillW > 36 * s)
+            DrawPill(g, s, modeLabel, badgeFont, modeColor, pillX, 16 * s, maxPillW);
+
+        DrawTextButton(g, s, _resetRect, "Reset", btnFont);
+        DrawTextButton(g, s, _settingsRect, "JSON", btnFont);
+        DrawTextButton(g, s, _closeRect, "✕", btnFont);
     }
 
     private void DrawMetricCard(
         Graphics g,
-        int y,
-        int h,
+        float s,
+        float y,
+        float h,
         string title,
         string subtitle,
         string primaryValue,
@@ -296,52 +336,65 @@ public sealed class FlyoutForm : Form
         string? extraStat,
         bool isWatts)
     {
-        var rect = new RectangleF(12, y, Width - 24, h);
+        float margin = 12 * s;
+        var rect = new RectangleF(margin, y, Width - margin * 2, h);
         using var cardBrush = new SolidBrush(CardColor);
         using var cardPen = new Pen(BorderColor, 1f);
-        using var path = RoundedRect(rect, 8f);
+        using var path = RoundedRect(rect, 8f * s);
         g.FillPath(cardBrush, path);
         g.DrawPath(cardPen, path);
 
         using var titleFont = new Font("Segoe UI", 9.5f, FontStyle.Bold);
         using var subFont = new Font("Segoe UI", 7.8f, FontStyle.Regular);
-        using var valFont = new Font("Segoe UI", 10.5f, FontStyle.Bold);
-        using var statFont = new Font("Segoe UI", 7.5f, FontStyle.Regular);
+        using var valFont = new Font("Segoe UI", 10.0f, FontStyle.Bold);
+        using var statFont = new Font("Segoe UI", 7.4f, FontStyle.Regular);
 
         using var primaryBrush = new SolidBrush(TextPrimary);
         using var mutedBrush = new SolidBrush(TextMuted);
         using var secBrush = new SolidBrush(secondaryColor);
 
-        // Left: Title & truncated subtitle
-        g.DrawString(title, titleFont, primaryBrush, rect.X + 10, rect.Y + 7);
-        var subRect = new RectangleF(rect.X + 10, rect.Y + 25, 225, 16);
-        using var trimFormat = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
-        g.DrawString(subtitle, subFont, mutedBrush, subRect, trimFormat);
+        float padX = 10 * s;
+        float rightEdge = rect.Right - padX;
 
-        // Right: Primary reading + secondary badge
+        // Row 1: Title (left) & Primary + Badge (right)
+        g.DrawString(title, titleFont, primaryBrush, rect.X + padX, rect.Y + 7 * s);
+
         using var rightFormat = new StringFormat { Alignment = StringAlignment.Far, FormatFlags = StringFormatFlags.NoWrap };
-        float rightEdge = rect.Right - 10;
         if (!string.IsNullOrEmpty(secondaryBadge))
         {
             SizeF secSize = g.MeasureString(secondaryBadge, valFont);
-            g.DrawString(secondaryBadge, valFont, secBrush, new PointF(rightEdge, rect.Y + 6), rightFormat);
-            g.DrawString(primaryValue, valFont, primaryBrush, new PointF(rightEdge - secSize.Width - 6, rect.Y + 6), rightFormat);
+            g.DrawString(secondaryBadge, valFont, secBrush, new PointF(rightEdge, rect.Y + 6 * s), rightFormat);
+            g.DrawString(primaryValue, valFont, primaryBrush, new PointF(rightEdge - secSize.Width - 6 * s, rect.Y + 6 * s), rightFormat);
         }
         else
         {
-            g.DrawString(primaryValue, valFont, primaryBrush, new PointF(rightEdge, rect.Y + 6), rightFormat);
+            g.DrawString(primaryValue, valFont, primaryBrush, new PointF(rightEdge, rect.Y + 6 * s), rightFormat);
         }
 
-        // Bottom left: 60s sparkline
-        var sparkRect = new RectangleF(rect.X + 10, rect.Y + 45, 145, 23);
+        // Row 2: Truncated subtitle cleanly above sparkline row
+        var subRect = new RectangleF(rect.X + padX, rect.Y + 28 * s, rect.Width - padX * 2, 18 * s);
+        using var trimFormat = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+        g.DrawString(subtitle, subFont, mutedBrush, subRect, trimFormat);
+
+        // Row 3: Bottom-left 60s sparkline + Bottom-right Min/Avg/Max
+        float sparkW = 122 * s;
+        float sparkH = 22 * s;
+        float sparkY = rect.Bottom - sparkH - 8 * s;
+        var sparkRect = new RectangleF(rect.X + padX, sparkY, sparkW, sparkH);
         DrawSparkline(g, sparkRect, history, sparkColor);
 
-        // Bottom right: Min / Max / Avg
         string statText = FormatHistoryStats(history, isWatts ? "W" : "");
         if (!string.IsNullOrEmpty(extraStat))
             statText = $"{statText} · {extraStat}";
 
-        g.DrawString(statText, statFont, mutedBrush, new PointF(rightEdge, rect.Y + 51), rightFormat);
+        var statRect = new RectangleF(sparkRect.Right + 8 * s, sparkY + 3 * s, rightEdge - (sparkRect.Right + 8 * s), 18 * s);
+        using var statRightFormat = new StringFormat
+        {
+            Alignment = StringAlignment.Far,
+            Trimming = StringTrimming.EllipsisCharacter,
+            FormatFlags = StringFormatFlags.NoWrap
+        };
+        g.DrawString(statText, statFont, mutedBrush, statRect, statRightFormat);
     }
 
     private static void DrawSparkline(Graphics g, RectangleF area, MetricHistory? history, Color color)
@@ -387,14 +440,14 @@ public sealed class FlyoutForm : Form
         g.DrawLines(pen, poly);
     }
 
-    private void DrawFooter(Graphics g)
+    private void DrawFooter(Graphics g, float s)
     {
         using var footerFont = new Font("Segoe UI", 7.8f);
         using var mutedBrush = new SolidBrush(TextMuted);
         string unit = _settings.UseFahrenheit ? "°F" : "°C";
         string smooth = _settings.SmoothingEnabled ? "EMA On" : "Raw";
         string info = $"Poll: {_settings.PollIntervalMs / 1000}s · {smooth} · {unit} · 60s window";
-        g.DrawString(info, footerFont, mutedBrush, 14, Height - 24);
+        g.DrawString(info, footerFont, mutedBrush, 14 * s, Height - 25 * s);
     }
 
     private static string FormatBattMeta(TelemetrySnapshot s)
@@ -427,26 +480,28 @@ public sealed class FlyoutForm : Form
         _ => Color.FromArgb(74, 222, 128)
     };
 
-    private static void DrawPill(Graphics g, string text, Font font, Color color, float x, float y)
+    private static void DrawPill(Graphics g, float s, string text, Font font, Color color, float x, float y, float maxWidth)
     {
         SizeF sz = g.MeasureString(text, font);
-        var rect = new RectangleF(x, y, sz.Width + 10, sz.Height + 3);
+        float w = Math.Min(maxWidth, sz.Width + 10 * s);
+        var rect = new RectangleF(x, y, w, sz.Height + 3 * s);
         using var bg = new SolidBrush(Color.FromArgb(35, color));
         using var pen = new Pen(Color.FromArgb(140, color), 1f);
         using var brush = new SolidBrush(color);
-        using var path = RoundedRect(rect, 5f);
+        using var path = RoundedRect(rect, 5f * s);
+        using var sf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
         g.FillPath(bg, path);
         g.DrawPath(pen, path);
-        g.DrawString(text, font, brush, x + 5, y + 1.5f);
+        g.DrawString(text, font, brush, new RectangleF(x + 5 * s, y + 1.5f * s, Math.Max(1f, w - 10 * s), sz.Height), sf);
     }
 
-    private static void DrawTextButton(Graphics g, Rectangle rect, string label, Font font)
+    private static void DrawTextButton(Graphics g, float s, RectangleF rect, string label, Font font)
     {
         using var bg = new SolidBrush(Color.FromArgb(32, 38, 52));
         using var pen = new Pen(BorderColor, 1f);
         using var brush = new SolidBrush(TextPrimary);
-        using var path = RoundedRect(rect, 4f);
-        using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+        using var path = RoundedRect(rect, 4f * s);
+        using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
         g.FillPath(bg, path);
         g.DrawPath(pen, path);
         g.DrawString(label, font, brush, rect, sf);

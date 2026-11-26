@@ -4,6 +4,7 @@ obj/
 *.user
 *.suo
 publish/
+publish*/
 artifacts/
 *.exe
 *.pdb

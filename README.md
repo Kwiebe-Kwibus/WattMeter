@@ -12,7 +12,7 @@ A lightweight Windows system tray utility for monitoring **CPU**, **iGPU**, **dG
   - **Wall Power**: Reads hardware ACPI/EMI `Win32_PowerMeter` when exposed and non-zero; otherwise estimates AC wall draw without double-counting iGPU power inside Intel/AMD CPU Package:
     `~Wall W = (CPU Package W + dGPU W + RestOfSystemW + Battery Charge W) / AdapterEfficiency`
     (`RestOfSystemWatts` defaults to `null` = auto `8W` on laptops / `25W` on desktops).
-- **Self-Contained & Bundled Sensors**: Single-file `WattMeter.exe` bundles `.NET 8`, `LibreHardwareMonitorLib 0.9.6`, and the SHA-256-verified `PawnIO 2.2.0` kernel driver installer (installed silently on first elevated launch if not already present).
+- **Self-Contained & Bundled Sensors**: Single-file `WattMeter.exe` bundles `.NET 8`, `LibreHardwareMonitorLib 0.9.6`, and the SHA-256-verified `PawnIO 2.2.0` kernel driver installer (installed silently on first elevated launch if not already present), plus direct Intel MSR (`PawnIO`) and Intel IGCL (`ControlLib.dll`) readers for newer Intel Core Ultra & Arc iGPU hardware.
 - **Elevation & Autostart**: Prompts UAC on launch for full hardware sensors (`LibreHardwareMonitorLib`), falls back cleanly to WMI-only mode if UAC is declined (`--no-elevate`), and supports silent no-UAC startup via Windows Task Scheduler.
 
 ## Configuration

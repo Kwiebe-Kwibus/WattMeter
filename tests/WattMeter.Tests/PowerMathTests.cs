@@ -182,4 +182,21 @@ public sealed class PowerMathTests
         byte[] hash = System.Security.Cryptography.SHA256.HashData(stream!);
         Assert.Equal(SensorMonitor.ExpectedPawnIoSha256, Convert.ToHexString(hash));
     }
+
+    [Fact]
+    public void IntelMsrEnergyWrapAround_ComputesCorrectWatts()
+    {
+        // Counter wrapped past uint.MaxValue by 1000 ticks at 1/16384 J per tick over 2.0s
+        uint prev = uint.MaxValue - 500;
+        uint curr = 499;
+        double energyUnit = 1.0 / 16384.0;
+        double watts = IntelMsrReader.ComputeWrappedEnergyWatts(prev, curr, energyUnit, 2.0);
+        Assert.Equal(1000 * energyUnit / 2.0, watts, precision: 6);
+    }
+
+    [Fact]
+    public void AppVersion_Reflects030()
+    {
+        Assert.Equal("0.3.0", FlyoutForm.AppVersion);
+    }
 }
