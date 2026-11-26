@@ -1,0 +1,42 @@
+# WattMeter
+
+A lightweight Windows system tray utility for monitoring **CPU**, **iGPU**, **dGPU** (auto-detected when present), **Battery** drain/gain, and **Wall (AC)** power consumption.
+
+## Features
+
+- **Dynamic 2-Line Tray Icon**: Displays real-time wattage (top) and temperature (bottom), color-coded by thermal and charging state. Switchable headline metrics via right-click menu.
+- **Expanded Dark Flyout Card** (left-click tray icon):
+  - **CPU**: Package power (`W`) and temperature (`°C`/`°F`), 60s sparkline, and session Min / Avg / Max.
+  - **iGPU & dGPU**: Automatic detection for Intel Arc/UHD, AMD Radeon, and NVIDIA GPUs; dGPU row appears automatically when present.
+  - **Battery**: Live signed drain (`-W`) or charge gain (`+W`), charge `%`, voltage, and remaining time ETA.
+  - **Wall Power**: Reads hardware ACPI/EMI `Win32_PowerMeter` when exposed and non-zero; otherwise estimates AC wall draw without double-counting iGPU power inside CPU Package:
+    `~Wall W = (CPU Package W + dGPU W + RestOfSystemW + Battery Charge W) / AdapterEfficiency`
+- **Elevation & Autostart**: Prompts UAC on launch for full hardware sensors (`LibreHardwareMonitorLib`), falls back cleanly to WMI-only mode if UAC is declined (`--no-elevate`), and supports silent no-UAC startup via Windows Task Scheduler.
+
+## Configuration
+
+Settings are stored at `%AppData%\WattMeter\settings.json` (and can be opened directly from the tray menu or flyout):
+
+```json
+{
+  "PollIntervalMs": 2000,
+  "SmoothingEnabled": true,
+  "UseFahrenheit": false,
+  "AdapterEfficiency": 0.88,
+  "RestOfSystemWatts": 8.0,
+  "TrayMode": "SystemAndCpuTemp"
+}
+```
+
+## Build & Test
+
+Requires [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) on Windows:
+
+```powershell
+dotnet test
+dotnet publish src/WattMeter/WattMeter.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./publish
+```
+
+## Releases
+
+Push a `v*` tag (or trigger the `Release` GitHub Actions workflow manually) to build and attach `WattMeter.exe` and `WattMeter-win-x64.zip`.
