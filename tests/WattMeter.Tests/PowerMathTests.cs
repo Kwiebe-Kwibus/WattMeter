@@ -171,4 +171,15 @@ public sealed class PowerMathTests
         Assert.Null(SensorMonitor.SanitizeAcpiMilliValue(900_000, 500_000));
         Assert.Equal(15.25, SensorMonitor.SanitizeAcpiMilliValue(15_250, 500_000));
     }
+
+    [Fact]
+    public void BundledPawnIoInstaller_IsEmbeddedAndMatchesSha256()
+    {
+        var asm = typeof(SensorMonitor).Assembly;
+        using Stream? stream = asm.GetManifestResourceStream(SensorMonitor.EmbeddedPawnIoResourceName);
+        Assert.NotNull(stream);
+
+        byte[] hash = System.Security.Cryptography.SHA256.HashData(stream!);
+        Assert.Equal(SensorMonitor.ExpectedPawnIoSha256, Convert.ToHexString(hash));
+    }
 }

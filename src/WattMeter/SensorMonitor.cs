@@ -1,6 +1,10 @@
+using System.Diagnostics;
 using System.Management;
+using System.Reflection;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using LibreHardwareMonitor.Hardware;
+using LibreHardwareMonitor.PawnIo;
 
 namespace WattMeter;
 
@@ -26,6 +30,11 @@ public sealed class SensorMonitor : IDisposable
 
         try
         {
+            if (isElevated && !PawnIo.IsInstalled)
+            {
+                EnsurePawnIoInstalled();
+            }
+
             _computer.Open();
             _lhmOpened = true;
         }
@@ -411,6 +420,54 @@ public sealed class SensorMonitor : IDisposable
         }
         catch { }
         return null;
+    }
+
+    internal const string EmbeddedPawnIoResourceName = "WattMeter.PawnIO_setup.exe";
+    internal const string ExpectedPawnIoSha256 = "1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032";
+
+    internal static bool EnsurePawnIoInstalled()
+    {
+        if (PawnIo.IsInstalled) return true;
+
+        using Stream? resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream(EmbeddedPawnIoResourceName);
+        if (resStream is null) return false;
+
+        string tempExe = Path.Combine(Path.GetTempPath(), $"WattMeter-PawnIO-{Environment.ProcessId}.exe");
+        try
+        {
+            using (var fs = new FileStream(tempExe, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                resStream.CopyTo(fs);
+            }
+
+            if (!VerifyFileSha256(tempExe, ExpectedPawnIoSha256))
+                return false;
+
+            using var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = tempExe,
+                Arguments = "-install -silent",
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+            proc?.WaitForExit(30_000);
+            return PawnIo.IsInstalled;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            try { if (File.Exists(tempExe)) File.Delete(tempExe); } catch { }
+        }
+    }
+
+    internal static bool VerifyFileSha256(string path, string expectedHex)
+    {
+        using var fs = File.OpenRead(path);
+        byte[] hash = SHA256.HashData(fs);
+        return Convert.ToHexString(hash).Equals(expectedHex, StringComparison.OrdinalIgnoreCase);
     }
 
     public void Dispose()

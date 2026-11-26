@@ -12,6 +12,25 @@
     <Version>0.2.0</Version>
   </PropertyGroup>
 
+  <PropertyGroup>
+    <PawnIoVersion>2.2.0</PawnIoVersion>
+    <PawnIoUrl>https://github.com/namazso/PawnIO.Setup/releases/download/$(PawnIoVersion)/PawnIO_setup.exe</PawnIoUrl>
+    <PawnIoSha256>1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032</PawnIoSha256>
+    <PawnIoFile>$(BaseIntermediateOutputPath)PawnIO_setup.exe</PawnIoFile>
+  </PropertyGroup>
+
+  <Target Name="DownloadAndVerifyPawnIo" BeforeTargets="AssignTargetPaths" Condition="'$(DesignTimeBuild)' != 'true'">
+    <DownloadFile SourceUrl="$(PawnIoUrl)" DestinationFolder="$(BaseIntermediateOutputPath)" Condition="!Exists('$(PawnIoFile)')" />
+    <GetFileHash Files="$(PawnIoFile)" Algorithm="SHA256">
+      <Output TaskParameter="Hash" PropertyName="ActualPawnIoHash" />
+    </GetFileHash>
+    <Delete Files="$(PawnIoFile)" Condition="'$(ActualPawnIoHash)' != '$(PawnIoSha256)'" />
+    <Error Text="PawnIO_setup.exe SHA-256 mismatch: expected $(PawnIoSha256), got $(ActualPawnIoHash)" Condition="'$(ActualPawnIoHash)' != '$(PawnIoSha256)'" />
+    <ItemGroup>
+      <EmbeddedResource Include="$(PawnIoFile)" LogicalName="WattMeter.PawnIO_setup.exe" />
+    </ItemGroup>
+  </Target>
+
   <ItemGroup>
     <InternalsVisibleTo Include="WattMeter.Tests" />
   </ItemGroup>
