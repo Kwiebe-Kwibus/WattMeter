@@ -195,9 +195,24 @@ public sealed class PowerMathTests
     }
 
     [Fact]
-    public void AppVersion_Reflects091()
+    public void AppVersion_Reflects092()
     {
-        Assert.Equal("0.9.1", FlyoutForm.AppVersion);
+        Assert.Equal("0.9.2", FlyoutForm.AppVersion);
+    }
+
+    [Fact]
+    public void StartupTaskXml_AllowsBatteryAndUnlimitedExecution()
+    {
+        string xml = StartupManager.BuildTaskXml(@"PC\User&Name", @"C:\Apps\WattMeter\WattMeter-slim.exe");
+        var doc = System.Xml.Linq.XDocument.Parse(xml);
+
+        Assert.Contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>", xml);
+        Assert.Contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>", xml);
+        Assert.Contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", xml);
+        Assert.Contains("<RunLevel>HighestAvailable</RunLevel>", xml);
+        Assert.Contains("<LogonType>InteractiveToken</LogonType>", xml);
+        Assert.Contains("User&amp;Name", xml);
+        Assert.NotNull(doc.Root);
     }
 
     [Fact]

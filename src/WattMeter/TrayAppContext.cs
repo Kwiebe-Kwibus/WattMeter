@@ -89,6 +89,7 @@ public sealed class TrayAppContext : ApplicationContext
         {
             try
             {
+                StartupManager.RefreshExistingTaskIfNeeded(_isElevated);
                 _ = _monitor.Read(_settings);
                 await Task.Delay(160, _signalCts.Token);
                 if (!_signalCts.IsCancellationRequested)
