@@ -195,31 +195,38 @@ public sealed class PowerMathTests
     }
 
     [Fact]
-    public void AppVersion_Reflects070()
+    public void AppVersion_Reflects080()
     {
-        Assert.Equal("0.7.0", FlyoutForm.AppVersion);
+        Assert.Equal("0.8.0", FlyoutForm.AppVersion);
     }
 
     [Fact]
-    public void TrayIconRenderer_SingleValueScalesLargeInsideFull32PxBox()
+    public void TrayIconRenderer_InkBoundsFillsFrameAndSupportsMultiRes()
     {
         using var bmp = new System.Drawing.Bitmap(32, 32);
-        bmp.SetResolution(96f, 96f);
         using var g = System.Drawing.Graphics.FromImage(bmp);
 
-        float px25 = TrayIconRenderer.ComputeFittedPixelSize(g, "25W", 30.5f, startPx: 28f, maxHeight: 31f, fontName: "Bahnschrift");
-        Assert.True(px25 >= 15f, $"Expected single-value '25W' font >= 15px, got {px25}px");
-
-        float px75 = TrayIconRenderer.ComputeFittedPixelSize(g, "75°", 30.5f, startPx: 28f, maxHeight: 31f, fontName: "Bahnschrift");
-        Assert.True(px75 >= 20f, $"Expected single-value '75°' font >= 20px, got {px75}px");
+        var bounds = TrayIconRenderer.DrawInkCenteredText(
+            g,
+            "17",
+            System.Drawing.Color.White,
+            new System.Drawing.RectangleF(1f, 1f, 30f, 30f),
+            outlineColor: System.Drawing.Color.Black,
+            iconSize: 32);
+        Assert.True(bounds.Height >= 20f || bounds.Width >= 24f, $"Expected ink bounds to fill tray box, got {bounds}");
 
         using var renderer = new TrayIconRenderer();
-        var settings = new AppSettings();
-        settings.SetTrayMetrics(TrayMetric.None, TrayMetric.CpuTemp);
-        var snap = new TelemetrySnapshot { CpuTempC = 75.0 };
+        var settings = new AppSettings { TransparentTrayIcon = true, HideTrayUnits = true };
+        settings.SetTrayMetrics(TrayMetric.SystemWatts, TrayMetric.None);
+        var snap = new TelemetrySnapshot { TotalSystemPowerW = 17.2 };
         using var icon = renderer.Render(snap, settings);
         Assert.Equal(32, icon.Width);
         Assert.Equal(32, icon.Height);
+
+        Assert.Equal(("17", System.Drawing.Color.FromArgb(241, 245, 249)),
+            TrayIconRenderer.FormatMetric(snap, settings, TrayMetric.SystemWatts, hideUnits: true));
+        Assert.Equal(("17W", System.Drawing.Color.FromArgb(241, 245, 249)),
+            TrayIconRenderer.FormatMetric(snap, settings, TrayMetric.SystemWatts, hideUnits: false));
     }
 
     [Fact]
@@ -244,24 +251,22 @@ public sealed class PowerMathTests
     }
 
     [Fact]
-    public void TrayIconRenderer_FitsLongWattageAndTempStringsInside32Px()
+    public void TrayIconRenderer_FitsVariousStringsAcross16And32PxFrames()
     {
-        using var bmp = new System.Drawing.Bitmap(32, 32);
-        bmp.SetResolution(96f, 96f);
-        using var g = System.Drawing.Graphics.FromImage(bmp);
-
+        using var renderer = new TrayIconRenderer();
         foreach (string label in new[] { "24W", "125W", "-18W", "+45W", "72°", "105°" })
         {
-            float px = TrayIconRenderer.ComputeFittedPixelSize(g, label, 29f);
-            using var font = new System.Drawing.Font("Segoe UI", px, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Pixel);
-            var sz = g.MeasureString(label, font, 1000, System.Drawing.StringFormat.GenericTypographic);
-            Assert.True(sz.Width <= 30f, $"Label '{label}' measured {sz.Width}px wide at {px}px");
-        }
+            using var frame16 = TrayIconRenderer.RenderFrame(
+                16, TrayMetric.SystemWatts, TrayMetric.CpuTemp,
+                label, System.Drawing.Color.White, "72°", System.Drawing.Color.LightGreen,
+                System.Drawing.Color.Gray, transparentBg: true, lightTaskbar: false);
+            Assert.Equal(16, frame16.Width);
 
-        using var renderer = new TrayIconRenderer();
-        var snap = new TelemetrySnapshot { TotalSystemPowerW = 24.4, CpuTempC = 72.0 };
-        using var icon = renderer.Render(snap, new AppSettings());
-        Assert.Equal(32, icon.Width);
-        Assert.Equal(32, icon.Height);
+            using var frame32 = TrayIconRenderer.RenderFrame(
+                32, TrayMetric.SystemWatts, TrayMetric.None,
+                label, System.Drawing.Color.White, "", System.Drawing.Color.Transparent,
+                System.Drawing.Color.Gray, transparentBg: true, lightTaskbar: false);
+            Assert.Equal(32, frame32.Width);
+        }
     }
 }

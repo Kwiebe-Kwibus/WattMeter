@@ -44,6 +44,9 @@ public sealed class AppSettings
     [JsonConverter(typeof(JsonStringEnumConverter))]
     public TrayMetric? TrayBottomMetric { get; set; } = null;
 
+    public bool HideTrayUnits { get; set; } = false;
+    public bool TransparentTrayIcon { get; set; } = true;
+
     public (TrayMetric Top, TrayMetric Bottom) GetEffectiveTrayMetrics()
     {
         if (TrayTopMetric.HasValue || TrayBottomMetric.HasValue)

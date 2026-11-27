@@ -14,6 +14,8 @@ public sealed class SettingsForm : Form
 
     private readonly ComboBox _topCombo;
     private readonly ComboBox _bottomCombo;
+    private readonly CheckBox _hideUnitsCheck;
+    private readonly CheckBox _transparentTrayCheck;
     private readonly ComboBox _pollCombo;
     private readonly ComboBox _unitCombo;
     private readonly CheckBox _smoothingCheck;
@@ -84,6 +86,8 @@ public sealed class SettingsForm : Form
 
         _topCombo = CreateCombo(MetricChoices);
         _bottomCombo = CreateCombo(MetricChoices);
+        _hideUnitsCheck = CreateCheck("Hide unit suffixes in tray (e.g. 17 instead of 17W)");
+        _transparentTrayCheck = CreateCheck("Transparent tray background (larger numbers)");
         _pollCombo = CreateCombo(new IntChoice[]
         {
             new(1000, "1 second"),
@@ -122,6 +126,8 @@ public sealed class SettingsForm : Form
         int row = 0;
         AddRow(layout, row++, "Tray Icon — Top Line:", _topCombo);
         AddRow(layout, row++, "Tray Icon — Bottom Line:", _bottomCombo);
+        AddRow(layout, row++, "Tray Readability:", _hideUnitsCheck);
+        AddRow(layout, row++, "Tray Style:", _transparentTrayCheck);
         AddRow(layout, row++, "Poll Interval:", _pollCombo);
         AddRow(layout, row++, "Temperature Unit:", _unitCombo);
         AddRow(layout, row++, "Smoothing:", _smoothingCheck);
@@ -217,6 +223,8 @@ public sealed class SettingsForm : Form
         }
 
         _unitCombo.SelectedIndex = _settings.UseFahrenheit ? 1 : 0;
+        _hideUnitsCheck.Checked = _settings.HideTrayUnits;
+        _transparentTrayCheck.Checked = _settings.TransparentTrayIcon;
         _smoothingCheck.Checked = _settings.SmoothingEnabled;
         _autostartCheck.Checked = StartupManager.IsSilentAutostartEnabled();
         _efficiencyNum.Value = (decimal)Math.Round(_settings.AdapterEfficiency * 100);
@@ -234,6 +242,8 @@ public sealed class SettingsForm : Form
             _settings.PollIntervalMs = poll.Value;
 
         _settings.UseFahrenheit = _unitCombo.SelectedIndex == 1;
+        _settings.HideTrayUnits = _hideUnitsCheck.Checked;
+        _settings.TransparentTrayIcon = _transparentTrayCheck.Checked;
         _settings.SmoothingEnabled = _smoothingCheck.Checked;
         _settings.AdapterEfficiency = (double)_efficiencyNum.Value / 100.0;
         _settings.RestOfSystemWatts = _autoRestCheck.Checked ? null : (double)_restNum.Value;
