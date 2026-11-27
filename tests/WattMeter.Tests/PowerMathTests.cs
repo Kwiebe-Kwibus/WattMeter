@@ -195,9 +195,31 @@ public sealed class PowerMathTests
     }
 
     [Fact]
-    public void AppVersion_Reflects062()
+    public void AppVersion_Reflects070()
     {
-        Assert.Equal("0.6.2", FlyoutForm.AppVersion);
+        Assert.Equal("0.7.0", FlyoutForm.AppVersion);
+    }
+
+    [Fact]
+    public void TrayIconRenderer_SingleValueScalesLargeInsideFull32PxBox()
+    {
+        using var bmp = new System.Drawing.Bitmap(32, 32);
+        bmp.SetResolution(96f, 96f);
+        using var g = System.Drawing.Graphics.FromImage(bmp);
+
+        float px25 = TrayIconRenderer.ComputeFittedPixelSize(g, "25W", 30.5f, startPx: 28f, maxHeight: 31f, fontName: "Bahnschrift");
+        Assert.True(px25 >= 15f, $"Expected single-value '25W' font >= 15px, got {px25}px");
+
+        float px75 = TrayIconRenderer.ComputeFittedPixelSize(g, "75°", 30.5f, startPx: 28f, maxHeight: 31f, fontName: "Bahnschrift");
+        Assert.True(px75 >= 20f, $"Expected single-value '75°' font >= 20px, got {px75}px");
+
+        using var renderer = new TrayIconRenderer();
+        var settings = new AppSettings();
+        settings.SetTrayMetrics(TrayMetric.None, TrayMetric.CpuTemp);
+        var snap = new TelemetrySnapshot { CpuTempC = 75.0 };
+        using var icon = renderer.Render(snap, settings);
+        Assert.Equal(32, icon.Width);
+        Assert.Equal(32, icon.Height);
     }
 
     [Fact]

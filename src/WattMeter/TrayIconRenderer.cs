@@ -74,11 +74,11 @@ public sealed class TrayIconRenderer : IDisposable
 
         if (bottomMetric == TrayMetric.None && topMetric != TrayMetric.None)
         {
-            DrawFittedLine(_g, topText, topColor, new RectangleF(1f, 3f, IconSize - 2f, IconSize - 6f), startPx: 16f);
+            DrawFittedLine(_g, topText, topColor, new RectangleF(0.5f, 0.5f, IconSize - 1f, IconSize - 1f), startPx: 28f, fontName: "Bahnschrift");
         }
         else if (topMetric == TrayMetric.None && bottomMetric != TrayMetric.None)
         {
-            DrawFittedLine(_g, bottomText, bottomColor, new RectangleF(1f, 3f, IconSize - 2f, IconSize - 6f), startPx: 16f);
+            DrawFittedLine(_g, bottomText, bottomColor, new RectangleF(0.5f, 0.5f, IconSize - 1f, IconSize - 1f), startPx: 28f, fontName: "Bahnschrift");
         }
         else
         {
@@ -98,7 +98,7 @@ public sealed class TrayIconRenderer : IDisposable
         return newIcon;
     }
 
-    internal static float ComputeFittedPixelSize(Graphics g, string text, float maxWidth, float startPx = 12.5f, float minPx = 7.5f)
+    internal static float ComputeFittedPixelSize(Graphics g, string text, float maxWidth, float startPx = 12.5f, float minPx = 7.5f, float maxHeight = float.MaxValue, string fontName = "Segoe UI")
     {
         using var sf = new StringFormat(StringFormat.GenericTypographic);
         sf.FormatFlags |= StringFormatFlags.NoWrap;
@@ -106,19 +106,19 @@ public sealed class TrayIconRenderer : IDisposable
         float px = startPx;
         while (px > minPx)
         {
-            using var probeFont = new Font("Segoe UI", px, FontStyle.Bold, GraphicsUnit.Pixel);
+            using var probeFont = new Font(fontName, px, FontStyle.Bold, GraphicsUnit.Pixel);
             SizeF sz = g.MeasureString(text, probeFont, 1000, sf);
-            if (sz.Width <= maxWidth)
+            if (sz.Width <= maxWidth && sz.Height <= maxHeight)
                 return px;
             px -= 0.5f;
         }
         return minPx;
     }
 
-    private void DrawFittedLine(Graphics g, string text, Color color, RectangleF box, float startPx = 12.5f)
+    private void DrawFittedLine(Graphics g, string text, Color color, RectangleF box, float startPx = 12.5f, string fontName = "Segoe UI")
     {
-        float px = ComputeFittedPixelSize(g, text, box.Width - 1f, startPx);
-        using var font = new Font("Segoe UI", px, FontStyle.Bold, GraphicsUnit.Pixel);
+        float px = ComputeFittedPixelSize(g, text, box.Width - 0.5f, startPx, maxHeight: box.Height, fontName: fontName);
+        using var font = new Font(fontName, px, FontStyle.Bold, GraphicsUnit.Pixel);
         using var brush = new SolidBrush(color);
         g.DrawString(text, font, brush, box, _drawFormat);
     }

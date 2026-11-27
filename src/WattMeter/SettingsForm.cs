@@ -60,7 +60,7 @@ public sealed class SettingsForm : Form
         _onRestartElevated = onRestartElevated;
 
         Text = $"WattMeter v{FlyoutForm.AppVersion} — Settings";
-        AutoScaleMode = AutoScaleMode.Font;
+        AutoScaleMode = AutoScaleMode.Dpi;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;

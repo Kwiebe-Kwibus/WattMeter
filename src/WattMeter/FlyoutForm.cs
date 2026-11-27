@@ -10,6 +10,12 @@ public sealed class FlyoutForm : Form
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromPoint(Point pt, uint dwFlags);
+
+    [DllImport("shcore.dll")]
+    private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
     private enum HeaderButton { None, Reset, Settings, Close }
 
     private TelemetrySnapshot? _snap;
@@ -52,9 +58,14 @@ public sealed class FlyoutForm : Form
         StartPosition = FormStartPosition.Manual;
 
         float s = ScaleFactor;
-        Width = (int)Math.Round(374 * s);
+        Width = (int)Math.Round(396 * s);
         Height = (int)Math.Round(400 * s);
 
+        DpiChanged += (_, _) =>
+        {
+            ApplyScaledSize();
+            Invalidate();
+        };
         Deactivate += (_, _) =>
         {
             _lastDeactivatedUtc = DateTime.UtcNow;
@@ -69,6 +80,41 @@ public sealed class FlyoutForm : Form
     }
 
     private float ScaleFactor => Math.Max(1.0f, DeviceDpi / 96f);
+
+    private static float GetCursorMonitorScaleFactor()
+    {
+        try
+        {
+            IntPtr mon = MonitorFromPoint(Cursor.Position, 2 /* MONITOR_DEFAULTTONEAREST */);
+            if (mon != IntPtr.Zero && GetDpiForMonitor(mon, 0 /* MDT_EFFECTIVE_DPI */, out uint dpiX, out _) == 0 && dpiX >= 96)
+                return dpiX / 96f;
+        }
+        catch { }
+        return 1.0f;
+    }
+
+    private static Font PxFont(float basePx, FontStyle style, float s) =>
+        new("Segoe UI", basePx * s, style, GraphicsUnit.Pixel);
+
+    private int GetCardCount() =>
+        _snap is null
+            ? 3
+            : 2 + (_snap.HasBattery ? 1 : 0)
+                + (_snap.IgpuName is not null || _snap.IgpuPowerW.HasValue || _snap.IgpuTempC.HasValue ? 1 : 0)
+                + (_snap.DgpuName is not null || _snap.DgpuPowerW.HasValue || _snap.DgpuTempC.HasValue ? 1 : 0);
+
+    private void ApplyScaledSize(float? explicitScale = null)
+    {
+        float s = explicitScale ?? ScaleFactor;
+        int cards = GetCardCount();
+        int targetWidth = (int)Math.Round(396 * s);
+        int targetHeight = (int)Math.Round((52 + cards * 86 + 28) * s);
+        if (Width != targetWidth || Height != targetHeight)
+        {
+            Width = targetWidth;
+            Height = targetHeight;
+        }
+    }
 
     public void RefreshAutostartStatus()
     {
@@ -93,19 +139,11 @@ public sealed class FlyoutForm : Form
         _settings = settings;
         _histories = histories;
 
-        float s = ScaleFactor;
-        int cards = 2 + (snap.HasBattery ? 1 : 0)
-                      + (snap.IgpuName is not null || snap.IgpuPowerW.HasValue || snap.IgpuTempC.HasValue ? 1 : 0)
-                      + (snap.DgpuName is not null || snap.DgpuPowerW.HasValue || snap.DgpuTempC.HasValue ? 1 : 0);
-
-        int targetWidth = (int)Math.Round(374 * s);
-        int targetHeight = (int)Math.Round((52 + cards * 86 + 28) * s);
-        if (Width != targetWidth || Height != targetHeight)
-        {
-            Width = targetWidth;
-            Height = targetHeight;
-            if (Visible) PositionNearTaskbar();
-        }
+        int prevW = Width;
+        int prevH = Height;
+        ApplyScaledSize();
+        if ((Width != prevW || Height != prevH) && Visible)
+            PositionNearTaskbar();
 
         if (Visible) Invalidate();
     }
@@ -129,15 +167,19 @@ public sealed class FlyoutForm : Form
     public void ShowNearTaskbar()
     {
         _autostartCached = StartupManager.IsSilentAutostartEnabled();
-        PositionNearTaskbar();
+        float targetScale = GetCursorMonitorScaleFactor();
+        ApplyScaledSize(targetScale);
+        PositionNearTaskbar(targetScale);
         if (!Visible) Show();
+        ApplyScaledSize();
+        PositionNearTaskbar();
         Activate();
         Invalidate();
     }
 
-    private void PositionNearTaskbar()
+    private void PositionNearTaskbar(float? explicitScale = null)
     {
-        float s = ScaleFactor;
+        float s = explicitScale ?? ScaleFactor;
         int margin = (int)Math.Round(12 * s);
         Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
         Left = Math.Max(wa.Left + 8, wa.Right - Width - margin);
@@ -315,10 +357,10 @@ public sealed class FlyoutForm : Form
 
     private void DrawHeader(Graphics g, float s)
     {
-        using var titleFont = new Font("Segoe UI", 10.5f, FontStyle.Bold);
-        using var verFont = new Font("Segoe UI", 8.0f, FontStyle.Regular);
-        using var badgeFont = new Font("Segoe UI", 7.0f, FontStyle.Bold);
-        using var btnFont = new Font("Segoe UI", 8.0f, FontStyle.Regular);
+        using var titleFont = PxFont(14f, FontStyle.Bold, s);
+        using var verFont = PxFont(10.5f, FontStyle.Regular, s);
+        using var badgeFont = PxFont(9.5f, FontStyle.Bold, s);
+        using var btnFont = PxFont(10.5f, FontStyle.Regular, s);
         using var titleBrush = new SolidBrush(TextPrimary);
         using var verBrush = new SolidBrush(TextMuted);
 
@@ -398,11 +440,11 @@ public sealed class FlyoutForm : Form
         using var barPath = RoundedRect(barRect, 1.5f * s);
         g.FillPath(barBrush, barPath);
 
-        using var titleFont = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-        using var subFont = new Font("Segoe UI", 7.8f, FontStyle.Regular);
-        using var valFont = new Font("Segoe UI", 10.5f, FontStyle.Bold);
-        using var pillFont = new Font("Segoe UI", 8.0f, FontStyle.Bold);
-        using var statFont = new Font("Segoe UI", 7.4f, FontStyle.Regular);
+        using var titleFont = PxFont(12.5f, FontStyle.Bold, s);
+        using var subFont = PxFont(10.5f, FontStyle.Regular, s);
+        using var valFont = PxFont(14f, FontStyle.Bold, s);
+        using var pillFont = PxFont(10.5f, FontStyle.Bold, s);
+        using var statFont = PxFont(10f, FontStyle.Regular, s);
 
         using var primaryBrush = new SolidBrush(TextPrimary);
         using var mutedBrush = new SolidBrush(TextMuted);
@@ -558,16 +600,16 @@ public sealed class FlyoutForm : Form
 
     private void DrawFooter(Graphics g, float s)
     {
-        using var footerFont = new Font("Segoe UI", 7.6f);
+        using var footerFont = PxFont(10f, FontStyle.Regular, s);
         using var mutedBrush = new SolidBrush(TextMuted);
         string unit = _settings.UseFahrenheit ? "°F" : "°C";
-        string smooth = _settings.SmoothingEnabled ? "EMA On" : "Raw";
-        string left = $"Poll {_settings.PollIntervalMs / 1000}s · {smooth} · {unit} · 60s window";
-        g.DrawString(left, footerFont, mutedBrush, 14 * s, Height - 23 * s);
+        string smooth = _settings.SmoothingEnabled ? "EMA" : "Raw";
+        string left = $"Poll {_settings.PollIntervalMs / 1000}s · {smooth} · {unit} · 60s";
+        g.DrawString(left, footerFont, mutedBrush, 14 * s, Height - 22 * s);
 
         string auto = _autostartCached ? "Autostart: On" : "Autostart: Off";
         using var rightFormat = new StringFormat { Alignment = StringAlignment.Far };
-        g.DrawString(auto, footerFont, mutedBrush, new PointF(Width - 14 * s, Height - 23 * s), rightFormat);
+        g.DrawString(auto, footerFont, mutedBrush, new PointF(Width - 14 * s, Height - 22 * s), rightFormat);
     }
 
     private static string CleanHardwareName(string name) =>
