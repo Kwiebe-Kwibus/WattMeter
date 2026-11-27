@@ -10,7 +10,7 @@ public sealed class SettingsForm : Form
     private readonly AppSettings _settings;
     private readonly bool _isElevated;
     private readonly Action _onApplied;
-    private readonly Action _onRestartElevated;
+    private readonly Func<bool> _onRestartElevated;
 
     private readonly ComboBox _topCombo;
     private readonly ComboBox _bottomCombo;
@@ -26,6 +26,7 @@ public sealed class SettingsForm : Form
 
     private static readonly Color BgColor = Color.FromArgb(18, 21, 28);
     private static readonly Color InputBg = Color.FromArgb(28, 34, 46);
+    private static readonly Color AccentBlue = Color.FromArgb(37, 99, 235);
     private static readonly Color TextPrimary = Color.FromArgb(241, 245, 249);
     private static readonly Color TextMuted = Color.FromArgb(148, 163, 184);
 
@@ -54,7 +55,7 @@ public sealed class SettingsForm : Form
         new(TrayMetric.None, "Blank / Hide Line")
     ];
 
-    public SettingsForm(AppSettings settings, bool isElevated, Action onApplied, Action onRestartElevated)
+    public SettingsForm(AppSettings settings, bool isElevated, Action onApplied, Func<bool> onRestartElevated)
     {
         _settings = settings;
         _isElevated = isElevated;
@@ -84,44 +85,48 @@ public sealed class SettingsForm : Form
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
-        _topCombo = CreateCombo(MetricChoices);
-        _bottomCombo = CreateCombo(MetricChoices);
-        _hideUnitsCheck = CreateCheck("Hide unit suffixes in tray (e.g. 17 instead of 17W)");
-        _transparentTrayCheck = CreateCheck("Transparent tray background (larger numbers)");
-        _pollCombo = CreateCombo(new IntChoice[]
+        _topCombo = CreateDarkCombo(MetricChoices, "Tray icon top line metric");
+        _bottomCombo = CreateDarkCombo(MetricChoices, "Tray icon bottom line metric");
+        _hideUnitsCheck = CreateCheck("Hide unit suffixes in tray (e.g. 17 instead of 17W)", "Hide unit suffixes in tray");
+        _transparentTrayCheck = CreateCheck("Transparent tray background (larger numbers)", "Transparent tray background");
+        _pollCombo = CreateDarkCombo(new IntChoice[]
         {
             new(1000, "1 second"),
             new(2000, "2 seconds (Default)"),
             new(5000, "5 seconds")
-        });
-        _unitCombo = CreateCombo(new[] { "Celsius (°C)", "Fahrenheit (°F)" });
+        }, "Sensor polling interval");
+        _unitCombo = CreateDarkCombo(new[] { "Celsius (°C)", "Fahrenheit (°F)" }, "Temperature unit");
 
-        _smoothingCheck = CreateCheck("Smooth readings (3-sample EMA)");
-        _autostartCheck = CreateCheck("Start with Windows (Silent / No UAC)");
+        _smoothingCheck = CreateCheck("Smooth readings (3-sample EMA)", "Smooth readings");
+        _autostartCheck = CreateCheck("Start with Windows (Silent / No UAC)", "Start with Windows without UAC");
 
         _efficiencyNum = new NumericUpDown
         {
             Minimum = 50,
             Maximum = 100,
-            Width = 90,
+            AutoSize = true,
+            MinimumSize = new Size(90, 0),
             BackColor = InputBg,
             ForeColor = TextPrimary,
-            BorderStyle = BorderStyle.FixedSingle
+            BorderStyle = BorderStyle.FixedSingle,
+            AccessibleName = "Adapter efficiency percentage"
         };
 
-        _autoRestCheck = CreateCheck("Auto (8W laptop / 25W desktop)");
+        _autoRestCheck = CreateCheck("Auto (8W laptop / 25W desktop)", "Auto system base power");
         _restNum = new NumericUpDown
         {
             Minimum = 0,
             Maximum = 150,
             DecimalPlaces = 1,
             Increment = 1,
-            Width = 90,
+            AutoSize = true,
+            MinimumSize = new Size(90, 0),
             BackColor = InputBg,
             ForeColor = TextPrimary,
-            BorderStyle = BorderStyle.FixedSingle
+            BorderStyle = BorderStyle.FixedSingle,
+            AccessibleName = "System base power in watts"
         };
-        _autoRestCheck.CheckedChanged += (_, _) => _restNum.Enabled = !_autoRestCheck.Checked;
+        _autoRestCheck.CheckedChanged += (_, _) => _restNum.Visible = !_autoRestCheck.Checked;
 
         int row = 0;
         AddRow(layout, row++, "Tray Icon — Top Line:", _topCombo);
@@ -137,8 +142,9 @@ public sealed class SettingsForm : Form
         var restPanel = new FlowLayoutPanel
         {
             AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
+            WrapContents = true,
             Margin = new Padding(0, 4, 0, 4)
         };
         restPanel.Controls.Add(_autoRestCheck);
@@ -171,14 +177,14 @@ public sealed class SettingsForm : Form
         btnBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         btnBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
-        var jsonBtn = CreateButton("Open settings.json", InputBg, TextMuted);
+        var jsonBtn = CreateButton("Open settings.json", InputBg, TextMuted, "Open raw settings JSON file");
         jsonBtn.Anchor = AnchorStyles.Left;
         jsonBtn.Click += (_, _) => StartupManager.OpenSettingsFile(_settings);
 
-        var cancelBtn = CreateButton("Cancel", InputBg, TextPrimary);
+        var cancelBtn = CreateButton("Cancel", InputBg, TextPrimary, "Cancel changes");
         cancelBtn.Click += (_, _) => Close();
 
-        var saveBtn = CreateButton("Save & Apply", Color.FromArgb(37, 99, 235), Color.White);
+        var saveBtn = CreateButton("Save & Apply", AccentBlue, Color.White, "Save and apply settings");
         saveBtn.Margin = new Padding(8, 0, 0, 0);
         saveBtn.Click += (_, _) => SaveAndApply();
 
@@ -230,7 +236,7 @@ public sealed class SettingsForm : Form
         _efficiencyNum.Value = (decimal)Math.Round(_settings.AdapterEfficiency * 100);
         _autoRestCheck.Checked = !_settings.RestOfSystemWatts.HasValue;
         _restNum.Value = (decimal)(_settings.RestOfSystemWatts ?? 8.0);
-        _restNum.Enabled = !_autoRestCheck.Checked;
+        _restNum.Visible = !_autoRestCheck.Checked;
     }
 
     private void SaveAndApply()
@@ -261,15 +267,14 @@ public sealed class SettingsForm : Form
                         "WattMeter Startup",
                         MessageBoxButtons.YesNo,
                         MessageBoxIcon.Information);
-                    if (res == DialogResult.Yes)
-                    {
-                        _onRestartElevated();
+                    if (res == DialogResult.Yes && _onRestartElevated())
                         return;
-                    }
+                    _autostartCheck.Checked = currentAuto;
                 }
                 else
                 {
                     MessageBox.Show(err, "WattMeter Startup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    _autostartCheck.Checked = currentAuto;
                 }
             }
         }
@@ -291,38 +296,65 @@ public sealed class SettingsForm : Form
         combo.SelectedIndex = 0;
     }
 
-    private static ComboBox CreateCombo<T>(IEnumerable<T> items) where T : notnull
+    private static ComboBox CreateDarkCombo<T>(IEnumerable<T> items, string accessibleName) where T : notnull
     {
         var cb = new ComboBox
         {
             DropDownStyle = ComboBoxStyle.DropDownList,
+            DrawMode = DrawMode.OwnerDrawFixed,
             BackColor = InputBg,
             ForeColor = TextPrimary,
             FlatStyle = FlatStyle.Flat,
-            Width = 230,
-            Margin = new Padding(0, 4, 0, 4)
+            Anchor = AnchorStyles.Left | AnchorStyles.Right,
+            MinimumSize = new Size(220, 0),
+            Margin = new Padding(0, 4, 0, 4),
+            AccessibleName = accessibleName
         };
         foreach (var item in items) cb.Items.Add(item);
+
+        cb.DrawItem += (_, e) =>
+        {
+            if (e.Index < 0) return;
+            bool selected = (e.State & DrawItemState.Selected) != 0;
+            using var bg = new SolidBrush(selected ? AccentBlue : InputBg);
+            e.Graphics.FillRectangle(bg, e.Bounds);
+            string text = cb.Items[e.Index]?.ToString() ?? "";
+            var padded = new Rectangle(e.Bounds.X + 4, e.Bounds.Y, Math.Max(1, e.Bounds.Width - 4), e.Bounds.Height);
+            TextRenderer.DrawText(e.Graphics, text, cb.Font, padded, TextPrimary, TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
+            if ((e.State & DrawItemState.Focus) != 0)
+                ControlPaint.DrawFocusRectangle(e.Graphics, e.Bounds);
+        };
+
         return cb;
     }
 
-    private static CheckBox CreateCheck(string text) => new()
+    private static CheckBox CreateCheck(string text, string accessibleName) => new()
     {
         Text = text,
         AutoSize = true,
         ForeColor = TextPrimary,
-        Margin = new Padding(0, 6, 8, 6)
+        Margin = new Padding(0, 6, 8, 6),
+        AccessibleName = accessibleName
     };
 
-    private static Button CreateButton(string text, Color bg, Color fg) => new()
+    private static Button CreateButton(string text, Color bg, Color fg, string accessibleName)
     {
-        Text = text,
-        AutoSize = true,
-        FlatStyle = FlatStyle.Flat,
-        BackColor = bg,
-        ForeColor = fg,
-        Padding = new Padding(10, 4, 10, 4)
-    };
+        var btn = new Button
+        {
+            Text = text,
+            AutoSize = true,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = bg,
+            ForeColor = fg,
+            Padding = new Padding(10, 4, 10, 4),
+            AccessibleName = accessibleName
+        };
+        btn.FlatAppearance.BorderColor = Color.FromArgb(48, 56, 74);
+        btn.FlatAppearance.BorderSize = 1;
+        btn.FlatAppearance.MouseOverBackColor = ControlPaint.Light(bg, 0.15f);
+        btn.FlatAppearance.MouseDownBackColor = ControlPaint.Dark(bg, 0.1f);
+        return btn;
+    }
 
     private static void AddRow(TableLayoutPanel layout, int row, string labelText, Control control)
     {

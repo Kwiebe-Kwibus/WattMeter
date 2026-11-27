@@ -51,6 +51,7 @@ public sealed class SensorMonitor : IDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS lpSystemPowerStatus);
 
+    private readonly object _readLock = new();
     private readonly Computer _computer;
     private readonly IntelMsrReader _intelMsr = new();
     private readonly IntelIgclReader _intelIgcl = new();
@@ -148,6 +149,14 @@ public sealed class SensorMonitor : IDisposable
     }
 
     public TelemetrySnapshot Read(AppSettings settings)
+    {
+        lock (_readLock)
+        {
+            return ReadCore(settings);
+        }
+    }
+
+    private TelemetrySnapshot ReadCore(AppSettings settings)
     {
         string cpuName = _cachedCpuName ?? "CPU";
         double? cpuPowerW = null;
@@ -445,22 +454,34 @@ public sealed class SensorMonitor : IDisposable
 
     private static double? PickSensor(IHardware hw, SensorType type, params string[] preferredNames)
     {
-        var sensors = EnumerateSensors(hw, type).ToList();
-        if (sensors.Count == 0) return null;
+        ISensor? first = null;
+        ISensor? partial = null;
+        int bestPrefIdx = int.MaxValue;
 
-        foreach (string pref in preferredNames)
+        foreach (var s in EnumerateSensors(hw, type))
         {
-            var exact = sensors.FirstOrDefault(s => s.Name.Equals(pref, StringComparison.OrdinalIgnoreCase));
-            if (exact?.Value is float v1) return v1;
+            first ??= s;
+            for (int i = 0; i < preferredNames.Length; i++)
+            {
+                if (s.Name.Equals(preferredNames[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    if (i == 0) return s.Value;
+                    if (i < bestPrefIdx)
+                    {
+                        bestPrefIdx = i;
+                        partial = s;
+                    }
+                    break;
+                }
+                if (i < bestPrefIdx && s.Name.Contains(preferredNames[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    bestPrefIdx = i + preferredNames.Length;
+                    partial = s;
+                }
+            }
         }
 
-        foreach (string pref in preferredNames)
-        {
-            var partial = sensors.FirstOrDefault(s => s.Name.Contains(pref, StringComparison.OrdinalIgnoreCase));
-            if (partial?.Value is float v2) return v2;
-        }
-
-        return sensors[0].Value;
+        return (partial ?? first)?.Value;
     }
 
     private static double? MaxSensor(IHardware hw, SensorType type)

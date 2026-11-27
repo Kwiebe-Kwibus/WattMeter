@@ -58,40 +58,39 @@ internal sealed class IntelMsrReader : IDisposable
                 pkgTempC = tjMax - readout;
             }
 
-            // Energy delta -> Watts (prime with short 150ms baseline on very first call so UI never opens empty)
+            // Energy delta -> Watts (non-blocking: first call captures baseline, subsequent ticks compute ΔE/Δt)
             if (_energyUnitJoules.HasValue)
             {
+                long nowTs = Stopwatch.GetTimestamp();
                 if (!_prevPkgEnergy.HasValue)
                 {
                     if (_msr.ReadMsr(MsrPkgEnergyStatus, out ulong p0))
                         _prevPkgEnergy = (uint)(p0 & 0xFFFFFFFF);
                     if (_msr.ReadMsr(MsrPp1EnergyStatus, out ulong g0))
                         _prevPp1Energy = (uint)(g0 & 0xFFFFFFFF);
-                    _prevTimestamp = Stopwatch.GetTimestamp();
-                    Thread.Sleep(150);
-                }
-
-                long nowTs = Stopwatch.GetTimestamp();
-                double dt = (double)(nowTs - _prevTimestamp) / Stopwatch.Frequency;
-                if (dt > 0.05)
-                {
-                    if (_msr.ReadMsr(MsrPkgEnergyStatus, out ulong p1))
-                    {
-                        uint curr = (uint)(p1 & 0xFFFFFFFF);
-                        if (_prevPkgEnergy.HasValue)
-                            pkgPowerW = ComputeWrappedEnergyWatts(_prevPkgEnergy.Value, curr, _energyUnitJoules.Value, dt);
-                        _prevPkgEnergy = curr;
-                    }
-
-                    if (_msr.ReadMsr(MsrPp1EnergyStatus, out ulong g1))
-                    {
-                        uint curr = (uint)(g1 & 0xFFFFFFFF);
-                        if (_prevPp1Energy.HasValue)
-                            pp1PowerW = ComputeWrappedEnergyWatts(_prevPp1Energy.Value, curr, _energyUnitJoules.Value, dt);
-                        _prevPp1Energy = curr;
-                    }
-
                     _prevTimestamp = nowTs;
+                }
+                else
+                {
+                    double dt = (double)(nowTs - _prevTimestamp) / Stopwatch.Frequency;
+                    if (dt > 0.05)
+                    {
+                        if (_msr.ReadMsr(MsrPkgEnergyStatus, out ulong p1))
+                        {
+                            uint curr = (uint)(p1 & 0xFFFFFFFF);
+                            pkgPowerW = ComputeWrappedEnergyWatts(_prevPkgEnergy.Value, curr, _energyUnitJoules.Value, dt);
+                            _prevPkgEnergy = curr;
+                        }
+
+                        if (_msr.ReadMsr(MsrPp1EnergyStatus, out ulong g1) && _prevPp1Energy.HasValue)
+                        {
+                            uint curr = (uint)(g1 & 0xFFFFFFFF);
+                            pp1PowerW = ComputeWrappedEnergyWatts(_prevPp1Energy.Value, curr, _energyUnitJoules.Value, dt);
+                            _prevPp1Energy = curr;
+                        }
+
+                        _prevTimestamp = nowTs;
+                    }
                 }
             }
 
@@ -270,22 +269,17 @@ internal sealed class IntelIgclReader : IDisposable
 
             if (tel.gpuEnergyCounter.bSupported && tel.timeStamp.bSupported)
             {
-                if (!_prevEnergyJ.HasValue || !_prevTimeS.HasValue)
-                {
-                    _prevEnergyJ = tel.gpuEnergyCounter.value.datadouble;
-                    _prevTimeS = tel.timeStamp.value.datadouble;
-                    Thread.Sleep(150);
-                    tel = new ctl_power_telemetry_t { Size = (uint)Marshal.SizeOf<ctl_power_telemetry_t>(), Version = 1 };
-                    if (ctlPowerTelemetryGet(_deviceHandle, ref tel) != 0) return false;
-                }
-
                 double currE = tel.gpuEnergyCounter.value.datadouble;
                 double currT = tel.timeStamp.value.datadouble;
-                double dt = currT - _prevTimeS.Value;
-                if (dt > 0.05 && currE >= _prevEnergyJ.Value)
+
+                if (_prevEnergyJ.HasValue && _prevTimeS.HasValue)
                 {
-                    double watts = (currE - _prevEnergyJ.Value) / dt;
-                    if (watts is >= 0 and < 500) gpuPowerW = watts;
+                    double dt = currT - _prevTimeS.Value;
+                    if (dt > 0.05 && currE >= _prevEnergyJ.Value)
+                    {
+                        double watts = (currE - _prevEnergyJ.Value) / dt;
+                        if (watts is >= 0 and < 500) gpuPowerW = watts;
+                    }
                 }
                 _prevEnergyJ = currE;
                 _prevTimeS = currT;

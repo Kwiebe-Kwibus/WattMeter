@@ -35,7 +35,7 @@ public sealed class TrayAppContext : ApplicationContext
         ["igpuC"] = new MetricHistory(),
         ["dgpuW"] = new MetricHistory(),
         ["dgpuC"] = new MetricHistory(),
-        ["battAbsW"] = new MetricHistory(),
+        ["battW"] = new MetricHistory(),
         ["wallW"] = new MetricHistory()
     };
 
@@ -58,7 +58,11 @@ public sealed class TrayAppContext : ApplicationContext
         _flyout = new FlyoutForm(
             _settings,
             ResetMinMax,
-            OpenSettingsDialog);
+            OpenSettingsDialog,
+            () => RestartAsAdmin());
+
+        // Ensure window handle exists before background listeners call BeginInvoke.
+        _ = _flyout.Handle;
 
         _notifyIcon = new NotifyIcon
         {
@@ -80,7 +84,18 @@ public sealed class TrayAppContext : ApplicationContext
         _timer.Tick += (_, _) => SampleAndRefresh();
         _timer.Start();
 
-        SampleAndRefresh();
+        // Prime baseline off the UI thread so launch is instant, then publish first delta ~160ms later.
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                _ = _monitor.Read(_settings);
+                await Task.Delay(160, _signalCts.Token);
+                if (!_signalCts.IsCancellationRequested)
+                    _flyout.BeginInvoke(SampleAndRefresh);
+            }
+            catch { }
+        });
     }
 
     private void StartSignalListener()
@@ -128,7 +143,7 @@ public sealed class TrayAppContext : ApplicationContext
         _histories["igpuC"].Add(now, snap.IgpuTempC);
         _histories["dgpuW"].Add(now, snap.DgpuPowerW);
         _histories["dgpuC"].Add(now, snap.DgpuTempC);
-        _histories["battAbsW"].Add(now, snap.BatteryPowerW.HasValue ? Math.Abs(snap.BatteryPowerW.Value) : null);
+        _histories["battW"].Add(now, snap.BatteryPowerW);
         _histories["wallW"].Add(now, snap.WallPowerW);
 
         _notifyIcon.Icon = _iconRenderer.Render(snap, _settings);
@@ -176,7 +191,13 @@ public sealed class TrayAppContext : ApplicationContext
 
     private ContextMenuStrip BuildContextMenu()
     {
-        var menu = new ContextMenuStrip();
+        var menu = new ContextMenuStrip
+        {
+            Renderer = new ToolStripProfessionalRenderer(new DarkMenuColorTable()),
+            ForeColor = Color.FromArgb(241, 245, 249),
+            BackColor = Color.FromArgb(23, 28, 38),
+            ShowImageMargin = true
+        };
 
         var openItem = new ToolStripMenuItem($"Open WattMeter v{FlyoutForm.AppVersion}") { Font = new Font(menu.Font, FontStyle.Bold) };
         openItem.Click += (_, _) => _flyout.ShowNearTaskbar();
@@ -349,10 +370,10 @@ public sealed class TrayAppContext : ApplicationContext
             h.ResetMinMaxAvg();
     }
 
-    private void RestartAsAdmin()
+    private bool RestartAsAdmin()
     {
         string? exe = Environment.ProcessPath;
-        if (string.IsNullOrWhiteSpace(exe)) return;
+        if (string.IsNullOrWhiteSpace(exe)) return false;
         try
         {
             Process.Start(new ProcessStartInfo(exe, "--elevated-child")
@@ -361,10 +382,12 @@ public sealed class TrayAppContext : ApplicationContext
                 UseShellExecute = true
             });
             ExitThread();
+            return true;
         }
         catch
         {
             // User declined UAC prompt.
+            return false;
         }
     }
 
@@ -382,5 +405,28 @@ public sealed class TrayAppContext : ApplicationContext
         _showSignal.Dispose();
         _signalCts.Dispose();
         base.ExitThreadCore();
+    }
+
+    private sealed class DarkMenuColorTable : ProfessionalColorTable
+    {
+        private static readonly Color MenuBg = Color.FromArgb(23, 28, 38);
+        private static readonly Color MenuBorderColor = Color.FromArgb(48, 56, 74);
+        private static readonly Color HoverBg = Color.FromArgb(40, 49, 68);
+
+        public override Color MenuBorder => MenuBorderColor;
+        public override Color MenuItemBorder => HoverBg;
+        public override Color MenuItemSelected => HoverBg;
+        public override Color MenuItemSelectedGradientBegin => HoverBg;
+        public override Color MenuItemSelectedGradientEnd => HoverBg;
+        public override Color MenuStripGradientBegin => MenuBg;
+        public override Color MenuStripGradientEnd => MenuBg;
+        public override Color ToolStripDropDownBackground => MenuBg;
+        public override Color ImageMarginGradientBegin => MenuBg;
+        public override Color ImageMarginGradientMiddle => MenuBg;
+        public override Color ImageMarginGradientEnd => MenuBg;
+        public override Color SeparatorDark => MenuBorderColor;
+        public override Color SeparatorLight => MenuBg;
+        public override Color CheckBackground => Color.FromArgb(37, 99, 235);
+        public override Color CheckSelectedBackground => Color.FromArgb(59, 130, 246);
     }
 }
