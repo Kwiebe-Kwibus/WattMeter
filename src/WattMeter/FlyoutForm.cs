@@ -45,7 +45,6 @@ public sealed class FlyoutForm : Form
     private readonly Pen _dividerPen = new(DividerColor, 1f);
     private readonly SolidBrush _primaryBrush = new(TextPrimary);
     private readonly SolidBrush _mutedBrush = new(TextMuted);
-    private Font? _btnFont;
 
     public static string AppVersion =>
         typeof(FlyoutForm).Assembly.GetName().Version is Version v
@@ -173,12 +172,6 @@ public sealed class FlyoutForm : Form
         _closeBtn.Bounds = new Rectangle(Width - margin - closeW, btnY, closeW, btnH);
         _settingsBtn.Bounds = new Rectangle(_closeBtn.Left - gap - settingsW, btnY, settingsW, btnH);
         _resetBtn.Bounds = new Rectangle(_settingsBtn.Left - gap - resetW, btnY, resetW, btnH);
-
-        Font? oldBtnFont = _btnFont;
-        _btnFont = PxFont(10.5f, FontStyle.Regular, s);
-        foreach (var b in new[] { _resetBtn, _settingsBtn, _closeBtn, _elevateBtn })
-            b.Font = _btnFont;
-        oldBtnFont?.Dispose();
 
         if (NeedsAdminBanner())
         {
@@ -804,7 +797,6 @@ public sealed class FlyoutForm : Form
             _dividerPen.Dispose();
             _primaryBrush.Dispose();
             _mutedBrush.Dispose();
-            _btnFont?.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -855,6 +847,8 @@ public sealed class FlyoutForm : Form
                     : BorderColor;
 
             var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            float s = Math.Max(1.0f, DeviceDpi / 96f);
+            using var font = PxFont(10.5f, FontStyle.Regular, s);
             using var bgBrush = new SolidBrush(bg);
             using var pen = new Pen(border, Focused ? 1.5f : 1f);
             using var textBrush = new SolidBrush(TextPrimary);
@@ -863,7 +857,7 @@ public sealed class FlyoutForm : Form
 
             g.FillPath(bgBrush, path);
             g.DrawPath(pen, path);
-            g.DrawString(Text, Font, textBrush, rect, sf);
+            g.DrawString(Text, font, textBrush, rect, sf);
         }
     }
 }

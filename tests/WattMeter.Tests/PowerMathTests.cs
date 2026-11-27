@@ -195,9 +195,53 @@ public sealed class PowerMathTests
     }
 
     [Fact]
-    public void AppVersion_Reflects090()
+    public void AppVersion_Reflects091()
     {
-        Assert.Equal("0.9.0", FlyoutForm.AppVersion);
+        Assert.Equal("0.9.1", FlyoutForm.AppVersion);
+    }
+
+    [Fact]
+    public void FlyoutForm_RendersRepeatedlyWithActionButtonsWithoutGdiErrors()
+    {
+        using var form = new FlyoutForm(new AppSettings(), () => { }, () => { }, () => false);
+        _ = form.Handle;
+
+        var histories = new Dictionary<string, MetricHistory>
+        {
+            ["cpuW"] = new(),
+            ["cpuC"] = new(),
+            ["igpuW"] = new(),
+            ["igpuC"] = new(),
+            ["dgpuW"] = new(),
+            ["dgpuC"] = new(),
+            ["battW"] = new(),
+            ["wallW"] = new()
+        };
+        var t0 = DateTime.UtcNow;
+        var snap = new TelemetrySnapshot
+        {
+            Timestamp = t0,
+            IsElevated = false,
+            LibreHardwareActive = false,
+            CpuName = "Intel Core Ultra X7 358H",
+            CpuPowerW = 14.0,
+            CpuTempC = 65.0,
+            HasBattery = true,
+            BatteryChargePercent = 78,
+            BatteryPowerW = 0.0,
+            PowerOnline = true,
+            WallPowerW = 22.6,
+            WallPowerIsEstimated = true
+        };
+        histories["cpuW"].Add(t0, 14.0);
+        histories["wallW"].Add(t0, 22.6);
+
+        form.UpdateData(snap, new AppSettings(), histories);
+        form.UpdateData(snap with { CpuPowerW = 16.5 }, new AppSettings(), histories);
+
+        using var bmp = new System.Drawing.Bitmap(form.Width, form.Height);
+        form.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, form.Width, form.Height));
+        Assert.True(bmp.Width > 300);
     }
 
     [Fact]
