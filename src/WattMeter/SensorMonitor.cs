@@ -12,14 +12,14 @@ namespace WattMeter;
 public sealed class SensorMonitor : IDisposable
 {
     [StructLayout(LayoutKind.Sequential)]
-    private struct SYSTEM_BATTERY_STATE
+    internal struct SYSTEM_BATTERY_STATE
     {
         [MarshalAs(UnmanagedType.U1)] public bool AcOnLine;
         [MarshalAs(UnmanagedType.U1)] public bool BatteryPresent;
         [MarshalAs(UnmanagedType.U1)] public bool Charging;
         [MarshalAs(UnmanagedType.U1)] public bool Discharging;
-        public byte Spare1, Spare2, Spare3, Spare4;
-        public uint Tag;
+        public byte Spare1, Spare2, Spare3;
+        public byte BatteryTag;
         public uint MaxCapacity;
         public uint RemainingCapacity;
         public int Rate;

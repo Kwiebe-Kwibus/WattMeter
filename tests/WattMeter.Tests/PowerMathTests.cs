@@ -195,9 +195,19 @@ public sealed class PowerMathTests
     }
 
     [Fact]
-    public void AppVersion_Reflects092()
+    public void AppVersion_Reflects093()
     {
-        Assert.Equal("0.9.2", FlyoutForm.AppVersion);
+        Assert.Equal("0.9.3", FlyoutForm.AppVersion);
+    }
+
+    [Fact]
+    public void SystemBatteryState_MatchesWin32AbiLayout()
+    {
+        Assert.Equal(32, System.Runtime.InteropServices.Marshal.SizeOf<SensorMonitor.SYSTEM_BATTERY_STATE>());
+        Assert.Equal(8, (int)System.Runtime.InteropServices.Marshal.OffsetOf<SensorMonitor.SYSTEM_BATTERY_STATE>(nameof(SensorMonitor.SYSTEM_BATTERY_STATE.MaxCapacity)));
+        Assert.Equal(12, (int)System.Runtime.InteropServices.Marshal.OffsetOf<SensorMonitor.SYSTEM_BATTERY_STATE>(nameof(SensorMonitor.SYSTEM_BATTERY_STATE.RemainingCapacity)));
+        Assert.Equal(16, (int)System.Runtime.InteropServices.Marshal.OffsetOf<SensorMonitor.SYSTEM_BATTERY_STATE>(nameof(SensorMonitor.SYSTEM_BATTERY_STATE.Rate)));
+        Assert.Equal(20, (int)System.Runtime.InteropServices.Marshal.OffsetOf<SensorMonitor.SYSTEM_BATTERY_STATE>(nameof(SensorMonitor.SYSTEM_BATTERY_STATE.EstimatedTime)));
     }
 
     [Fact]
