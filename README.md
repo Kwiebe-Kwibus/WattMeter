@@ -1,5 +1,10 @@
 # WattMeter
 
+[![Version](https://img.shields.io/badge/version-v0.9.3-blue.svg)](https://github.com/Kwiebe-Kwibus/WattMeter/releases/tag/v0.9.3)
+[![Author](https://img.shields.io/badge/author-Kwiebe--Kwibus-e6202d.svg)](https://github.com/Kwiebe-Kwibus)
+[![Windows](https://img.shields.io/badge/Windows-x64-0078D6.svg)](https://github.com/Kwiebe-Kwibus/WattMeter/releases)
+[![.NET 8](https://img.shields.io/badge/.NET-8-512BD4.svg)](https://dotnet.microsoft.com/download/dotnet/8.0)
+
 Windows system tray utility for monitoring CPU, iGPU, dGPU (auto-detected when present), battery drain/gain, and wall (AC) power draw.
 
 ## Features
