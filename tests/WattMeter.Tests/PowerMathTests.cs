@@ -195,9 +195,9 @@ public sealed class PowerMathTests
     }
 
     [Fact]
-    public void AppVersion_Reflects0108()
+    public void AppVersion_Reflects0109()
     {
-        Assert.Equal("0.10.8", FlyoutForm.AppVersion);
+        Assert.Equal("0.10.9", FlyoutForm.AppVersion);
     }
 
     [Fact]
@@ -375,6 +375,14 @@ public sealed class PowerMathTests
 
         Assert.Single(s.GetPinnedSensors());
         Assert.Single(s.GetAllActiveCustomSensors());
+
+        s.ActiveFlyoutTab = 1;
+        s.Normalize();
+        Assert.Equal(1, s.ActiveFlyoutTab);
+
+        s.ActiveFlyoutTab = 99;
+        s.Normalize();
+        Assert.Equal(0, s.ActiveFlyoutTab);
     }
 
     [Fact]

@@ -198,29 +198,24 @@ public sealed class SettingsForm : Form
         // Action Buttons
         var btnBar = new TableLayoutPanel
         {
-            ColumnCount = 3,
+            ColumnCount = 2,
             Dock = DockStyle.Fill,
             AutoSize = true,
             Margin = new Padding(0, 14, 0, 0)
         };
         btnBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         btnBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        btnBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-
-        var jsonBtn = CreateButton("Open settings.json", InputBg, TextMuted, "Open raw settings JSON file");
-        jsonBtn.Anchor = AnchorStyles.Left;
-        jsonBtn.Click += (_, _) => StartupManager.OpenSettingsFile(_settings);
 
         var cancelBtn = CreateButton("Cancel", InputBg, TextPrimary, "Cancel changes");
+        cancelBtn.Anchor = AnchorStyles.Right;
         cancelBtn.Click += (_, _) => Close();
 
         var saveBtn = CreateButton("Save & Apply", AccentBlue, Color.White, "Save and apply settings");
         saveBtn.Margin = new Padding(8, 0, 0, 0);
         saveBtn.Click += (_, _) => SaveAndApply();
 
-        btnBar.Controls.Add(jsonBtn, 0, 0);
-        btnBar.Controls.Add(cancelBtn, 1, 0);
-        btnBar.Controls.Add(saveBtn, 2, 0);
+        btnBar.Controls.Add(cancelBtn, 0, 0);
+        btnBar.Controls.Add(saveBtn, 1, 0);
 
         layout.Controls.Add(btnBar, 0, row);
         layout.SetColumnSpan(btnBar, 2);

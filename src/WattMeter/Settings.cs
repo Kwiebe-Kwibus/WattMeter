@@ -56,6 +56,7 @@ public sealed class AppSettings
 
     public bool HideTrayUnits { get; set; } = false;
     public bool TransparentTrayIcon { get; set; } = true;
+    public int ActiveFlyoutTab { get; set; } = 0;
 
     public string? TrayTopCustomSensorId { get; set; } = null;
     public string? TrayBottomCustomSensorId { get; set; } = null;
@@ -159,6 +160,7 @@ public sealed class AppSettings
         AdapterEfficiency = Math.Clamp(AdapterEfficiency, 0.50, 1.00);
         if (RestOfSystemWatts.HasValue)
             RestOfSystemWatts = Math.Clamp(RestOfSystemWatts.Value, 0.0, 150.0);
+        ActiveFlyoutTab = ActiveFlyoutTab is 0 or 1 ? ActiveFlyoutTab : 0;
     }
 
     public void Save()

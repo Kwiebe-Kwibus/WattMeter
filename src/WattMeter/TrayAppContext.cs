@@ -313,10 +313,6 @@ public sealed class TrayAppContext : ApplicationContext
         resetItem.Click += (_, _) => ResetMinMax();
         menu.Items.Add(resetItem);
 
-        var cfgItem = new ToolStripMenuItem("Open settings.json");
-        cfgItem.Click += (_, _) => StartupManager.OpenSettingsFile(_settings);
-        menu.Items.Add(cfgItem);
-
         if (!_isElevated)
         {
             var elevateItem = new ToolStripMenuItem("Restart as Administrator");

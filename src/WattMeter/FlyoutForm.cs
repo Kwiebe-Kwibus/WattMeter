@@ -59,6 +59,7 @@ public sealed class FlyoutForm : Form
     public FlyoutForm(AppSettings settings, Action onResetStats, Action onOpenSettings, Func<bool> onRestartAsAdmin)
     {
         _settings = settings;
+        _activeTab = settings.ActiveFlyoutTab is 0 or 1 ? settings.ActiveFlyoutTab : 0;
         _onResetStats = onResetStats;
         _onOpenSettings = onOpenSettings;
         _onRestartAsAdmin = onRestartAsAdmin;
@@ -117,6 +118,8 @@ public sealed class FlyoutForm : Form
         if (_activeTab == tab) return;
         _activeTab = tab;
         _sensorsScrollOffset = 0;
+        _settings.ActiveFlyoutTab = tab;
+        _settings.Save();
         ApplyScaledSize();
         if (Visible) PositionNearTaskbar();
         Invalidate();
