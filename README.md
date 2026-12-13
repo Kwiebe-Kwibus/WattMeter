@@ -1,25 +1,31 @@
 # WattMeter
 
-[![Version](https://img.shields.io/badge/version-v0.9.3-blue.svg)](https://github.com/Kwiebe-Kwibus/WattMeter/releases/tag/v0.9.3)
+[![Version](https://img.shields.io/badge/version-v0.10.8-blue.svg)](https://github.com/Kwiebe-Kwibus/WattMeter/releases/tag/v0.10.8)
 [![Author](https://img.shields.io/badge/author-Kwiebe--Kwibus-e6202d.svg)](https://github.com/Kwiebe-Kwibus)
 [![Windows](https://img.shields.io/badge/Windows-x64-0078D6.svg)](https://github.com/Kwiebe-Kwibus/WattMeter/releases)
 [![.NET 8](https://img.shields.io/badge/.NET-8-512BD4.svg)](https://dotnet.microsoft.com/download/dotnet/8.0)
 
-Windows system tray utility for monitoring CPU, iGPU, dGPU (auto-detected when present), battery drain/gain, and wall (AC) power draw.
+Windows system tray utility for monitoring CPU, iGPU, dGPU (auto-detected when present), battery drain/gain, wall (AC) power draw, and any pinned system sensor.
+
+## Screenshots
+
+| Power Tab | Sensors Tab |
+| :---: | :---: |
+| ![Power Tab](docs/screenshots/flyout-power.png) | ![Sensors Tab](docs/screenshots/flyout-sensors.png) |
+
+| System Sensors Picker | Settings |
+| :---: | :---: |
+| ![System Sensors Picker](docs/screenshots/sensor-picker.png) | ![Settings](docs/screenshots/settings.png) |
 
 ## Features
 
-- Two-line tray icon showing live wattage on top and temperature on the bottom, color-coded by thermal and charging state. Top and bottom metrics can be customized independently in Settings or switched with right-click presets.
-- Settings window (opened from the flyout or tray right-click menu) for silent Windows autostart, custom top/bottom tray metrics, polling interval, smoothing, °C/°F toggle, wall power efficiency, and base watts.
-- Expanded dark flyout card (left-click the tray icon):
-  - CPU: package power (`W`), temperature (`°C`/`°F`), 60s sparkline, and session Min / Avg / Max.
-  - iGPU and dGPU: auto-detects Intel Core Ultra / Arc, AMD Ryzen / Radeon iGPUs, and NVIDIA / AMD / Intel discrete GPUs (ignoring virtual display adapters). The dGPU row only appears when a discrete GPU is present.
-  - Battery: shown on laptops and UPS systems with live signed drain (`-W`) or charge gain (`+W`), charge `%`, voltage, and remaining time ETA.
-  - Wall power: reads hardware ACPI/EMI `Win32_PowerMeter` when exposed and non-zero. Otherwise it estimates AC wall draw without double-counting iGPU power inside the Intel/AMD CPU package:
-    `~Wall W = (CPU Package W + dGPU W + RestOfSystemW + Battery Charge W) / AdapterEfficiency`
-    (`RestOfSystemWatts` defaults to `null`, which uses `8W` on laptops and `25W` on desktops).
-- Single-file `WattMeter.exe` bundles `.NET 8`, `LibreHardwareMonitorLib 0.9.6`, and the SHA-256-verified `PawnIO 2.2.0` kernel driver installer (installed silently on first elevated launch if missing), plus direct Intel MSR (`PawnIO`) and Intel IGCL (`ControlLib.dll`) readers for newer Intel Core Ultra and Arc iGPU hardware.
-- Prompts UAC on launch for full hardware sensors (`LibreHardwareMonitorLib`), falls back to WMI-only mode if UAC is declined (`--no-elevate`), and supports silent no-UAC startup through Windows Task Scheduler.
+- **Customizable tray icon:** two-line or full-size single-metric tray icon showing live wattage, temperature, battery %, or any pinned custom sensor, color-coded by thermal and charging state. Supports transparent or boxed backgrounds and optional unit hiding.
+- **Two-tab dark flyout (`Power` | `Sensors`):**
+  - **Power tab:** CPU package (`W`, `°C`/`°F`), iGPU, dGPU (auto-detected when present), Battery (signed `-W`/`+W`, `%`, voltage, ETA), and Wall Power (`Win32_PowerMeter` or AC estimate without double-counting iGPU inside CPU package), with dynamic-width 60s sparklines and session `Min / Avg / Max`.
+  - **Sensors tab:** scrollable list of pinned custom sensors (`Memory`, `Storage`, `Network`, `Fans`, `Clocks`, `Voltages`, `CPU/GPU` extras) with 60s sparklines and unit-aware stats.
+- **Zero-overhead custom sensor picker:** `Settings -> Manage System Sensors...` scans all LibreHardwareMonitor modules (`CPU`, `GPU`, `Memory`, `Storage`, `Network`, `Motherboard`, `Controller`, `PSU`, `Battery`) lazily on demand, groups them by hardware with live search and collapsible headers, and only polls modules that own pinned sensors.
+- **Multi-machine & portable:** `PinnedSensorsByMachine` in `settings.json` stores pinned sensors per `Environment.MachineName`; auto-detects Intel Core Ultra / Arc, AMD Ryzen / Radeon, and NVIDIA GPUs.
+- **Self-contained & silent autostart:** single-file `WattMeter.exe` bundles `.NET 8`, `LibreHardwareMonitorLib 0.9.6`, and SHA-256-verified `PawnIO 2.2.0`, plus direct Intel MSR (`PawnIO`) and Intel IGCL (`ControlLib.dll`) readers, with silent no-UAC startup via Windows Task Scheduler.
 
 ## Configuration
 
