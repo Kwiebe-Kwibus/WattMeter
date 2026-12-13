@@ -24,7 +24,17 @@ public enum TrayMetric
     CpuTemp,
     GpuTemp,
     BatteryPercent,
+    Custom,
     None
+}
+
+public sealed class CustomSensorConfig
+{
+    public string Id { get; set; } = "";
+    public string Label { get; set; } = "";
+    public string HardwareName { get; set; } = "";
+    public string HardwareType { get; set; } = "";
+    public string SensorType { get; set; } = "";
 }
 
 public sealed class AppSettings
@@ -46,6 +56,34 @@ public sealed class AppSettings
 
     public bool HideTrayUnits { get; set; } = false;
     public bool TransparentTrayIcon { get; set; } = true;
+
+    public string? TrayTopCustomSensorId { get; set; } = null;
+    public string? TrayBottomCustomSensorId { get; set; } = null;
+    public Dictionary<string, List<CustomSensorConfig>> PinnedSensorsByMachine { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public IReadOnlyList<CustomSensorConfig> GetPinnedSensors() =>
+        PinnedSensorsByMachine.TryGetValue(Environment.MachineName, out var list) ? list : [];
+
+    public void SetPinnedSensors(IEnumerable<CustomSensorConfig> sensors) =>
+        PinnedSensorsByMachine[Environment.MachineName] = [.. sensors];
+
+    public IEnumerable<CustomSensorConfig> GetAllActiveCustomSensors()
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var s in GetPinnedSensors())
+        {
+            if (!string.IsNullOrWhiteSpace(s.Id) && seen.Add(s.Id))
+                yield return s;
+        }
+        if (TrayTopMetric == TrayMetric.Custom && !string.IsNullOrWhiteSpace(TrayTopCustomSensorId) && seen.Add(TrayTopCustomSensorId))
+        {
+            yield return new CustomSensorConfig { Id = TrayTopCustomSensorId, Label = TrayTopCustomSensorId };
+        }
+        if (TrayBottomMetric == TrayMetric.Custom && !string.IsNullOrWhiteSpace(TrayBottomCustomSensorId) && seen.Add(TrayBottomCustomSensorId))
+        {
+            yield return new CustomSensorConfig { Id = TrayBottomCustomSensorId, Label = TrayBottomCustomSensorId };
+        }
+    }
 
     public (TrayMetric Top, TrayMetric Bottom) GetEffectiveTrayMetrics()
     {
@@ -69,10 +107,12 @@ public sealed class AppSettings
         TrayBottomMetric = null;
     }
 
-    public void SetTrayMetrics(TrayMetric top, TrayMetric bottom)
+    public void SetTrayMetrics(TrayMetric top, TrayMetric bottom, string? topCustomId = null, string? bottomCustomId = null)
     {
         TrayTopMetric = top;
         TrayBottomMetric = bottom;
+        TrayTopCustomSensorId = top == TrayMetric.Custom ? topCustomId : null;
+        TrayBottomCustomSensorId = bottom == TrayMetric.Custom ? bottomCustomId : null;
     }
 
     public double EffectiveRestOfSystemWatts(bool hasBattery) =>

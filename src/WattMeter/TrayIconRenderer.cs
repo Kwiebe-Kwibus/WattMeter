@@ -26,8 +26,8 @@ public sealed class TrayIconRenderer : IDisposable
     public Icon Render(TelemetrySnapshot snap, AppSettings settings)
     {
         (TrayMetric topMetric, TrayMetric bottomMetric) = settings.GetEffectiveTrayMetrics();
-        (string topText, Color topColor) = FormatMetric(snap, settings, topMetric, settings.HideTrayUnits);
-        (string bottomText, Color bottomColor) = FormatMetric(snap, settings, bottomMetric, settings.HideTrayUnits);
+        (string topText, Color topColor) = FormatMetric(snap, settings, topMetric, settings.HideTrayUnits, settings.TrayTopCustomSensorId);
+        (string bottomText, Color bottomColor) = FormatMetric(snap, settings, bottomMetric, settings.HideTrayUnits, settings.TrayBottomCustomSensorId);
         bool lightTaskbar = IsSystemTaskbarLight();
         Color borderColor = GetAccentBorder(snap);
 
@@ -236,7 +236,12 @@ public sealed class TrayIconRenderer : IDisposable
         return path.GetBounds();
     }
 
-    internal static (string Text, Color Color) FormatMetric(TelemetrySnapshot snap, AppSettings settings, TrayMetric metric, bool hideUnits = false)
+    internal static (string Text, Color Color) FormatMetric(
+        TelemetrySnapshot snap,
+        AppSettings settings,
+        TrayMetric metric,
+        bool hideUnits = false,
+        string? customSensorId = null)
     {
         return metric switch
         {
@@ -252,8 +257,47 @@ public sealed class TrayIconRenderer : IDisposable
             TrayMetric.BatteryPercent => snap.HasBattery && snap.BatteryChargePercent.HasValue
                 ? (hideUnits ? $"{snap.BatteryChargePercent.Value:F0}" : $"{snap.BatteryChargePercent.Value:F0}%", Color.FromArgb(148, 163, 184))
                 : ("--", Color.FromArgb(148, 163, 184)),
+            TrayMetric.Custom => FormatCustomMetric(snap, settings, customSensorId, hideUnits),
             _ => ("", Color.Transparent)
         };
+    }
+
+    private static (string Text, Color Color) FormatCustomMetric(
+        TelemetrySnapshot snap,
+        AppSettings settings,
+        string? customSensorId,
+        bool hideUnits)
+    {
+        if (string.IsNullOrWhiteSpace(customSensorId))
+            return ("--", Color.FromArgb(148, 163, 184));
+
+        CustomSensorReading? reading = null;
+        for (int i = 0; i < snap.CustomSensors.Count; i++)
+        {
+            if (snap.CustomSensors[i].Id == customSensorId)
+            {
+                reading = snap.CustomSensors[i];
+                break;
+            }
+        }
+
+        if (reading is null || !reading.Value.HasValue)
+            return ("--", Color.FromArgb(148, 163, 184));
+
+        if (reading.SensorType.Equals("Temperature", StringComparison.OrdinalIgnoreCase))
+            return FormatTemp(reading.Value, settings.UseFahrenheit, snap, hideUnits);
+
+        string text = PowerCalculator.FormatSensorValue(reading.Value, reading.SensorType, settings.UseFahrenheit, compact: true, hideUnits);
+        Color color = reading.SensorType switch
+        {
+            "Power" => Color.FromArgb(56, 189, 248),
+            "Load" or "Level" or "Control" => Color.FromArgb(96, 165, 250),
+            "Fan" => Color.FromArgb(45, 212, 191),
+            "Clock" => Color.FromArgb(192, 132, 252),
+            "Throughput" => Color.FromArgb(250, 204, 21),
+            _ => Color.FromArgb(241, 245, 249)
+        };
+        return (text, color);
     }
 
     private static (string Text, Color Color) FormatWatts(double? watts, Color color, bool hideUnits) =>

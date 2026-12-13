@@ -39,6 +39,8 @@ public sealed class TrayAppContext : ApplicationContext
         ["wallW"] = new MetricHistory()
     };
 
+    private readonly Dictionary<string, EmaSmoother> _customSmoothers = new(StringComparer.Ordinal);
+
     private ToolStripMenuItem _autostartItem = null!;
     private ToolStripMenuItem _smoothingItem = null!;
     private ToolStripMenuItem _modeMenu = null!;
@@ -52,7 +54,7 @@ public sealed class TrayAppContext : ApplicationContext
     {
         _isElevated = isElevated;
         _settings = AppSettings.Load();
-        _monitor = new SensorMonitor(isElevated);
+        _monitor = new SensorMonitor(isElevated, _settings);
         _iconRenderer = new TrayIconRenderer();
 
         _flyout = new FlyoutForm(
@@ -124,6 +126,21 @@ public sealed class TrayAppContext : ApplicationContext
         TelemetrySnapshot raw = _monitor.Read(_settings);
         bool smooth = _settings.SmoothingEnabled;
 
+        CustomSensorReading[] smoothedCustom = raw.CustomSensors.Count > 0
+            ? new CustomSensorReading[raw.CustomSensors.Count]
+            : [];
+        for (int i = 0; i < raw.CustomSensors.Count; i++)
+        {
+            CustomSensorReading cs = raw.CustomSensors[i];
+            if (!_customSmoothers.TryGetValue(cs.Id, out var smoother))
+            {
+                smoother = new EmaSmoother(0.5);
+                _customSmoothers[cs.Id] = smoother;
+            }
+            double? smoothedVal = smoother.Update(cs.Value, smooth);
+            smoothedCustom[i] = cs with { Value = smoothedVal };
+        }
+
         TelemetrySnapshot snap = raw with
         {
             CpuPowerW = _smoothers["cpuW"].Update(raw.CpuPowerW, smooth),
@@ -134,7 +151,8 @@ public sealed class TrayAppContext : ApplicationContext
             DgpuTempC = _smoothers["dgpuC"].Update(raw.DgpuTempC, smooth),
             BatteryPowerW = _smoothers["battW"].Update(raw.BatteryPowerW, smooth),
             WallPowerW = _smoothers["wallW"].Update(raw.WallPowerW, smooth),
-            TotalSystemPowerW = _smoothers["sysW"].Update(raw.TotalSystemPowerW, smooth)
+            TotalSystemPowerW = _smoothers["sysW"].Update(raw.TotalSystemPowerW, smooth),
+            CustomSensors = smoothedCustom
         };
 
         DateTime now = snap.Timestamp;
@@ -146,6 +164,17 @@ public sealed class TrayAppContext : ApplicationContext
         _histories["dgpuC"].Add(now, snap.DgpuTempC);
         _histories["battW"].Add(now, snap.BatteryPowerW);
         _histories["wallW"].Add(now, snap.WallPowerW);
+        for (int i = 0; i < smoothedCustom.Length; i++)
+        {
+            CustomSensorReading cs = smoothedCustom[i];
+            string key = "custom:" + cs.Id;
+            if (!_histories.TryGetValue(key, out var hist))
+            {
+                hist = new MetricHistory();
+                _histories[key] = hist;
+            }
+            hist.Add(now, cs.Value);
+        }
 
         _notifyIcon.Icon = _iconRenderer.Render(snap, _settings);
         string tooltip = BuildTooltip(snap);
@@ -354,9 +383,11 @@ public sealed class TrayAppContext : ApplicationContext
         _settingsForm = new SettingsForm(
             _settings,
             _isElevated,
+            () => _monitor.DiscoverAllSensors(_settings),
             () =>
             {
                 _timer.Interval = _settings.PollIntervalMs;
+                _monitor.SyncActiveCustomSensors(_settings);
                 _flyout.RefreshAutostartStatus();
                 SampleAndRefresh();
             },

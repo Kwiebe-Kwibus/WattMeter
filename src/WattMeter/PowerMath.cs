@@ -2,6 +2,13 @@ using System.Globalization;
 
 namespace WattMeter;
 
+public sealed record CustomSensorReading(
+    string Id,
+    string Label,
+    string HardwareName,
+    string SensorType,
+    double? Value);
+
 public sealed record TelemetrySnapshot
 {
     public DateTime Timestamp { get; init; }
@@ -33,6 +40,8 @@ public sealed record TelemetrySnapshot
     public double? WallPowerW { get; init; }
     public bool WallPowerIsEstimated { get; init; }
     public double? TotalSystemPowerW { get; init; }
+
+    public IReadOnlyList<CustomSensorReading> CustomSensors { get; init; } = [];
 }
 
 public static class PowerCalculator
@@ -151,6 +160,98 @@ public static class PowerCalculator
         int h = (int)eta.Value.TotalHours;
         int m = eta.Value.Minutes;
         return h > 0 ? $"{h}h {m:D2}m" : $"{m}m";
+    }
+
+    public static string FormatSensorValue(double? value, string sensorType, bool useFahrenheit, bool compact = false, bool hideUnits = false)
+    {
+        if (!value.HasValue) return compact ? "--" : "N/A";
+        double v = value.Value;
+
+        if (sensorType.Equals("Temperature", StringComparison.OrdinalIgnoreCase))
+        {
+            double disp = useFahrenheit ? v * 9.0 / 5.0 + 32.0 : v;
+            string unit = hideUnits ? "" : (compact ? "°" : (useFahrenheit ? "°F" : "°C"));
+            return string.Create(CultureInfo.InvariantCulture, $"{disp:F0}{unit}");
+        }
+
+        if (sensorType.Equals("Power", StringComparison.OrdinalIgnoreCase))
+        {
+            string unit = hideUnits ? "" : (compact ? "W" : " W");
+            return compact
+                ? string.Create(CultureInfo.InvariantCulture, $"{Math.Round(v):F0}{unit}")
+                : string.Create(CultureInfo.InvariantCulture, $"{v:F1}{unit}");
+        }
+
+        if (sensorType.Equals("Load", StringComparison.OrdinalIgnoreCase) ||
+            sensorType.Equals("Level", StringComparison.OrdinalIgnoreCase) ||
+            sensorType.Equals("Control", StringComparison.OrdinalIgnoreCase))
+        {
+            string unit = hideUnits ? "" : "%";
+            return string.Create(CultureInfo.InvariantCulture, $"{Math.Round(v):F0}{unit}");
+        }
+
+        if (sensorType.Equals("Clock", StringComparison.OrdinalIgnoreCase))
+        {
+            if (compact && v >= 1000.0)
+                return hideUnits
+                    ? string.Create(CultureInfo.InvariantCulture, $"{v / 1000.0:F1}")
+                    : string.Create(CultureInfo.InvariantCulture, $"{v / 1000.0:F1}G");
+            string unit = hideUnits ? "" : (compact ? "M" : " MHz");
+            return string.Create(CultureInfo.InvariantCulture, $"{Math.Round(v):F0}{unit}");
+        }
+
+        if (sensorType.Equals("Fan", StringComparison.OrdinalIgnoreCase))
+        {
+            if (compact && v >= 1000.0)
+                return hideUnits
+                    ? string.Create(CultureInfo.InvariantCulture, $"{v / 1000.0:F1}")
+                    : string.Create(CultureInfo.InvariantCulture, $"{v / 1000.0:F1}k");
+            string unit = hideUnits ? "" : (compact ? "" : " RPM");
+            return string.Create(CultureInfo.InvariantCulture, $"{Math.Round(v):F0}{unit}");
+        }
+
+        if (sensorType.Equals("Voltage", StringComparison.OrdinalIgnoreCase))
+        {
+            string unit = hideUnits ? "" : (compact ? "V" : " V");
+            return string.Create(CultureInfo.InvariantCulture, $"{v:F2}{unit}");
+        }
+
+        if (sensorType.Equals("Current", StringComparison.OrdinalIgnoreCase))
+        {
+            string unit = hideUnits ? "" : (compact ? "A" : " A");
+            return string.Create(CultureInfo.InvariantCulture, $"{v:F1}{unit}");
+        }
+
+        if (sensorType.Equals("Data", StringComparison.OrdinalIgnoreCase))
+        {
+            string unit = hideUnits ? "" : (compact ? "G" : " GB");
+            return string.Create(CultureInfo.InvariantCulture, $"{v:F1}{unit}");
+        }
+
+        if (sensorType.Equals("SmallData", StringComparison.OrdinalIgnoreCase))
+        {
+            string unit = hideUnits ? "" : (compact ? "M" : " MB");
+            return string.Create(CultureInfo.InvariantCulture, $"{v:F0}{unit}");
+        }
+
+        if (sensorType.Equals("Throughput", StringComparison.OrdinalIgnoreCase))
+        {
+            // LHM reports Throughput in bytes/sec.
+            if (v >= 1024.0 * 1024.0)
+            {
+                string unit = hideUnits ? "" : (compact ? "M" : " MB/s");
+                return string.Create(CultureInfo.InvariantCulture, $"{v / (1024.0 * 1024.0):F1}{unit}");
+            }
+            if (v >= 1024.0)
+            {
+                string unit = hideUnits ? "" : (compact ? "K" : " KB/s");
+                return string.Create(CultureInfo.InvariantCulture, $"{v / 1024.0:F0}{unit}");
+            }
+            string bUnit = hideUnits ? "" : (compact ? "B" : " B/s");
+            return string.Create(CultureInfo.InvariantCulture, $"{v:F0}{bUnit}");
+        }
+
+        return string.Create(CultureInfo.InvariantCulture, $"{v:F1}");
     }
 }
 

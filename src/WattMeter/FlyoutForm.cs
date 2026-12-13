@@ -30,6 +30,11 @@ public sealed class FlyoutForm : Form
     private readonly ActionButton _settingsBtn;
     private readonly ActionButton _closeBtn;
     private readonly ActionButton _elevateBtn;
+    private readonly ActionButton _powerTabBtn;
+    private readonly ActionButton _sensorsTabBtn;
+    private readonly ActionButton _pickSensorsBtn;
+    private int _activeTab; // 0 = Power, 1 = Sensors
+    private int _sensorsScrollOffset;
     private RectangleF _badgeRect;
     private string _badgeTooltip = "";
     private RectangleF _wallBarRect;
@@ -79,7 +84,12 @@ public sealed class FlyoutForm : Form
         _elevateBtn = CreateHeaderButton("Restart as Admin", "Run elevated for CPU & GPU hardware sensors", 3, () => _onRestartAsAdmin());
         _elevateBtn.Visible = false;
 
-        Controls.AddRange([_resetBtn, _settingsBtn, _closeBtn, _elevateBtn]);
+        _powerTabBtn = CreateHeaderButton("Power", "Show core power & thermal summary", 4, () => SwitchTab(0));
+        _sensorsTabBtn = CreateHeaderButton("Sensors", "Show pinned custom system sensors", 5, () => SwitchTab(1));
+        _pickSensorsBtn = CreateHeaderButton("Pick Sensors in Settings", "Open Settings to choose system sensors to track", 6, () => _onOpenSettings());
+        _pickSensorsBtn.Visible = false;
+
+        Controls.AddRange([_resetBtn, _settingsBtn, _closeBtn, _elevateBtn, _powerTabBtn, _sensorsTabBtn, _pickSensorsBtn]);
 
         float s = ScaleFactor;
         Width = (int)Math.Round(396 * s);
@@ -97,8 +107,35 @@ public sealed class FlyoutForm : Form
             Hide();
         };
         MouseMove += OnFormMouseMove;
+        MouseWheel += OnFormMouseWheel;
         KeyPreview = true;
         KeyDown += (_, e) => { if (e.KeyCode == Keys.Escape) Hide(); };
+    }
+
+    private void SwitchTab(int tab)
+    {
+        if (_activeTab == tab) return;
+        _activeTab = tab;
+        _sensorsScrollOffset = 0;
+        ApplyScaledSize();
+        if (Visible) PositionNearTaskbar();
+        Invalidate();
+    }
+
+    private void OnFormMouseWheel(object? sender, MouseEventArgs e)
+    {
+        if (_activeTab != 1) return;
+        int total = _settings.GetPinnedSensors().Count;
+        int maxOffset = Math.Max(0, total - 5);
+        if (maxOffset <= 0) return;
+
+        int delta = e.Delta > 0 ? -1 : 1;
+        int next = Math.Clamp(_sensorsScrollOffset + delta, 0, maxOffset);
+        if (next != _sensorsScrollOffset)
+        {
+            _sensorsScrollOffset = next;
+            Invalidate();
+        }
     }
 
     private ActionButton CreateHeaderButton(string text, string tooltip, int tabIndex, Action onClick)
@@ -146,10 +183,22 @@ public sealed class FlyoutForm : Form
     private void ApplyScaledSize(float? explicitScale = null)
     {
         float s = explicitScale ?? ScaleFactor;
-        int cards = GetCardCount();
         int bannerH = NeedsAdminBanner() ? 32 : 0;
+        int tabBarH = 28;
+        int contentH;
+        if (_activeTab == 1)
+        {
+            int pinnedCount = _settings.GetPinnedSensors().Count;
+            int visibleRows = pinnedCount == 0 ? 0 : Math.Min(5, pinnedCount);
+            contentH = pinnedCount == 0 ? 150 : visibleRows * 88;
+        }
+        else
+        {
+            contentH = GetCardCount() * 88;
+        }
+
         int targetWidth = (int)Math.Round(396 * s);
-        int targetHeight = (int)Math.Round((50 + bannerH + cards * 88 + 30) * s);
+        int targetHeight = (int)Math.Round((46 + tabBarH + bannerH + contentH + 30) * s);
         if (Width != targetWidth || Height != targetHeight)
         {
             Width = targetWidth;
@@ -173,17 +222,41 @@ public sealed class FlyoutForm : Form
         _settingsBtn.Bounds = new Rectangle(_closeBtn.Left - gap - settingsW, btnY, settingsW, btnH);
         _resetBtn.Bounds = new Rectangle(_settingsBtn.Left - gap - resetW, btnY, resetW, btnH);
 
+        int tabY = (int)Math.Round(43 * s);
+        int tabH = (int)Math.Round(22 * s);
+        int tabW = (Width - (int)Math.Round(28 * s) - gap) / 2;
+        int tabX = (int)Math.Round(14 * s);
+        _powerTabBtn.Bounds = new Rectangle(tabX, tabY, tabW, tabH);
+        _sensorsTabBtn.Bounds = new Rectangle(tabX + tabW + gap, tabY, tabW, tabH);
+        int pinnedCount = _settings.GetPinnedSensors().Count;
+        _sensorsTabBtn.Text = pinnedCount > 0 ? $"Sensors ({pinnedCount})" : "Sensors";
+        _powerTabBtn.IsActive = _activeTab == 0;
+        _sensorsTabBtn.IsActive = _activeTab == 1;
+
         if (NeedsAdminBanner())
         {
             int bannerMargin = (int)Math.Round(18 * s);
             int elevW = (int)Math.Round(114 * s);
             int elevH = (int)Math.Round(20 * s);
-            _elevateBtn.Bounds = new Rectangle(Width - bannerMargin - elevW, (int)Math.Round(49 * s), elevW, elevH);
+            _elevateBtn.Bounds = new Rectangle(Width - bannerMargin - elevW, (int)Math.Round(77 * s), elevW, elevH);
             _elevateBtn.Visible = true;
         }
         else
         {
             _elevateBtn.Visible = false;
+        }
+
+        if (_activeTab == 1 && pinnedCount == 0)
+        {
+            int pickW = (int)Math.Round(176 * s);
+            int pickH = (int)Math.Round(28 * s);
+            int pickY = (int)Math.Round((NeedsAdminBanner() ? 176 : 144) * s);
+            _pickSensorsBtn.Bounds = new Rectangle((Width - pickW) / 2, pickY, pickW, pickH);
+            _pickSensorsBtn.Visible = true;
+        }
+        else
+        {
+            _pickSensorsBtn.Visible = false;
         }
     }
 
@@ -308,11 +381,18 @@ public sealed class FlyoutForm : Form
         DrawHeader(g, s);
         if (_snap is null) return;
 
-        float y = 46 * s;
+        float y = 74 * s;
         if (NeedsAdminBanner())
         {
             DrawAdminBanner(g, s, y);
             y += 30 * s;
+        }
+
+        if (_activeTab == 1)
+        {
+            DrawCustomSensorsTab(g, s, y);
+            DrawFooter(g, s);
+            return;
         }
 
         float rowH = 84 * s;
@@ -488,6 +568,99 @@ public sealed class FlyoutForm : Form
             : RectangleF.Empty;
     }
 
+    private void DrawCustomSensorsTab(Graphics g, float s, float y)
+    {
+        IReadOnlyList<CustomSensorConfig> pinned = _settings.GetPinnedSensors();
+        if (pinned.Count == 0)
+        {
+            using var emptyFont = PxFont(11f, FontStyle.Regular, s);
+            using var sf = new StringFormat { Alignment = StringAlignment.Center };
+            g.DrawString(
+                "No custom system sensors pinned yet.",
+                emptyFont,
+                _mutedBrush,
+                new RectangleF(18 * s, y + 32 * s, Width - 36 * s, 24 * s),
+                sf);
+            return;
+        }
+
+        float rowH = 84 * s;
+        float rowGap = 4 * s;
+        int maxStart = Math.Max(0, pinned.Count - 5);
+        int start = Math.Clamp(_sensorsScrollOffset, 0, maxStart);
+        int end = Math.Min(pinned.Count, start + 5);
+
+        for (int i = start; i < end; i++)
+        {
+            if (i > start)
+                g.DrawLine(_dividerPen, 14 * s, y - rowGap / 2f, Width - 14 * s, y - rowGap / 2f);
+
+            CustomSensorConfig cfg = pinned[i];
+            CustomSensorReading? reading = null;
+            foreach (var r in _snap!.CustomSensors)
+            {
+                if (r.Id == cfg.Id)
+                {
+                    reading = r;
+                    break;
+                }
+            }
+
+            string sensorType = reading?.SensorType ?? cfg.SensorType;
+            string hwName = CleanHardwareName(reading?.HardwareName ?? cfg.HardwareName);
+            string label = string.IsNullOrWhiteSpace(cfg.Label) ? (reading?.Label ?? cfg.Id) : cfg.Label;
+            string valText = PowerCalculator.FormatSensorValue(reading?.Value, sensorType, _settings.UseFahrenheit);
+            MetricHistory? hist = _histories.GetValueOrDefault("custom:" + cfg.Id);
+            Color accent = GetCustomSensorColor(sensorType, reading?.Value);
+            string stats = FormatCustomHistoryStats(hist, sensorType, _settings.UseFahrenheit);
+
+            DrawMetricRow(
+                g, s, y, rowH,
+                label,
+                string.IsNullOrWhiteSpace(hwName) ? sensorType : $"{hwName} · {sensorType}",
+                valText,
+                null,
+                accent,
+                hist,
+                accent,
+                null,
+                statsOverride: stats);
+            y += rowH + rowGap;
+        }
+
+        if (pinned.Count > 5)
+        {
+            using var hintFont = PxFont(8.8f, FontStyle.Regular, s);
+            using var sf = new StringFormat { Alignment = StringAlignment.Far };
+            g.DrawString(
+                $"Scroll ({start + 1}–{end} of {pinned.Count})",
+                hintFont,
+                _mutedBrush,
+                new RectangleF(14 * s, Height - 44 * s, Width - 28 * s, 14 * s),
+                sf);
+        }
+    }
+
+    private static Color GetCustomSensorColor(string sensorType, double? value) => sensorType switch
+    {
+        "Temperature" => GetTempColor(value),
+        "Power" => Color.FromArgb(56, 189, 248),
+        "Fan" => Color.FromArgb(45, 212, 191),
+        "Clock" => Color.FromArgb(192, 132, 252),
+        "Throughput" => Color.FromArgb(250, 204, 21),
+        _ => Color.FromArgb(96, 165, 250)
+    };
+
+    private static string FormatCustomHistoryStats(MetricHistory? h, string sensorType, bool useFahrenheit)
+    {
+        if (h is null || !h.Min.HasValue || !h.Avg.HasValue || !h.Max.HasValue)
+            return "Min -- · Avg -- · Max --";
+        string min = PowerCalculator.FormatSensorValue(h.Min, sensorType, useFahrenheit);
+        string avg = PowerCalculator.FormatSensorValue(h.Avg, sensorType, useFahrenheit);
+        string max = PowerCalculator.FormatSensorValue(h.Max, sensorType, useFahrenheit);
+        return $"Min {min} · Avg {avg} · Max {max}";
+    }
+
     private void DrawAdminBanner(Graphics g, float s, float y)
     {
         var bannerRect = new RectangleF(14 * s, y, Width - 28 * s, 26 * s);
@@ -518,7 +691,8 @@ public sealed class FlyoutForm : Form
         bool signedStats = false,
         double? batteryPercent = null,
         TelemetrySnapshot? wallBreakdown = null,
-        double restBase = 0)
+        double restBase = 0,
+        string? statsOverride = null)
     {
         float padX = 14 * s;
         float rightEdge = Width - 14 * s;
@@ -562,19 +736,21 @@ public sealed class FlyoutForm : Form
             DrawWallShareBar(g, s, padX, y + 38 * s, Width - padX * 2, wallBreakdown, restBase);
         }
 
-        // Row 3: Sparkline + Min/Avg/Max
-        float sparkW = 104 * s;
+        // Row 3: Sparkline + Min/Avg/Max (dynamic sparkline width based on stat text length & DPI scale)
+        string statText = statsOverride ?? FormatHistoryStats(history, signedStats);
+        if (!string.IsNullOrEmpty(extraStat))
+            statText = $"{statText} · {extraStat}";
+
+        float rowWidth = rightEdge - padX;
+        float statTextW = g.MeasureString(statText, statFont, new PointF(0, 0), StringFormat.GenericTypographic).Width + 4f * s;
+        float sparkW = ComputeSparklineWidth(rowWidth, statTextW, s);
         float sparkH = hasBar ? 18 * s : 25 * s;
         float sparkY = y + h - sparkH - 4 * s;
 
         var sparkRect = new RectangleF(padX, sparkY, sparkW, sparkH);
         DrawSparkline(g, sparkRect, history, sparkColor, signedStats);
 
-        string statText = FormatHistoryStats(history, signedStats);
-        if (!string.IsNullOrEmpty(extraStat))
-            statText = $"{statText} · {extraStat}";
-
-        var statRect = new RectangleF(sparkRect.Right + 8 * s, sparkY + (sparkH - 13 * s) / 2f, rightEdge - (sparkRect.Right + 8 * s), 15 * s);
+        var statRect = new RectangleF(sparkRect.Right + 10 * s, sparkY + (sparkH - 13 * s) / 2f, rightEdge - (sparkRect.Right + 10 * s), 15 * s);
         using var statRightFormat = new StringFormat
         {
             Alignment = StringAlignment.Far,
@@ -582,6 +758,18 @@ public sealed class FlyoutForm : Form
             FormatFlags = StringFormatFlags.NoWrap
         };
         g.DrawString(statText, statFont, _mutedBrush, statRect, statRightFormat);
+    }
+
+    internal static float ComputeSparklineWidth(float rowWidth, float statTextWidth, float scale)
+    {
+        float gap = 14f * scale;
+        float minW = 72f * scale;
+        float maxW = rowWidth * 0.64f;
+        float available = rowWidth - statTextWidth - gap;
+        float clamped = Math.Clamp(available, minW, Math.Max(minW, maxW));
+        float step = 12f * scale;
+        float snapped = (float)Math.Floor(clamped / step) * step;
+        return Math.Max(minW, snapped);
     }
 
     private static void DrawBatteryBar(Graphics g, float s, float x, float y, float w, double percent, Color fillColor)
@@ -805,6 +993,13 @@ public sealed class FlyoutForm : Form
     {
         private bool _hovered;
         private bool _pressed;
+        private bool _isActive;
+
+        public bool IsActive
+        {
+            get => _isActive;
+            set { if (_isActive != value) { _isActive = value; Invalidate(); } }
+        }
 
         public ActionButton()
         {
@@ -831,20 +1026,25 @@ public sealed class FlyoutForm : Form
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            if (Width <= 2 || Height <= 2) return;
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
             Color bg = _pressed
                 ? Color.FromArgb(56, 68, 92)
-                : _hovered
-                    ? Color.FromArgb(40, 49, 68)
-                    : Color.FromArgb(26, 32, 44);
+                : _isActive
+                    ? Color.FromArgb(37, 56, 92)
+                    : _hovered
+                        ? Color.FromArgb(40, 49, 68)
+                        : Color.FromArgb(26, 32, 44);
             Color border = Focused
                 ? Color.FromArgb(96, 165, 250)
-                : _hovered
-                    ? Color.FromArgb(78, 94, 126)
-                    : BorderColor;
+                : _isActive
+                    ? Color.FromArgb(59, 130, 246)
+                    : _hovered
+                        ? Color.FromArgb(78, 94, 126)
+                        : BorderColor;
 
             var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
             float s = Math.Max(1.0f, DeviceDpi / 96f);

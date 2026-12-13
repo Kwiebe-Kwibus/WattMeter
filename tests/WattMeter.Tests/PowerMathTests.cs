@@ -195,9 +195,9 @@ public sealed class PowerMathTests
     }
 
     [Fact]
-    public void AppVersion_Reflects093()
+    public void AppVersion_Reflects0108()
     {
-        Assert.Equal("0.9.3", FlyoutForm.AppVersion);
+        Assert.Equal("0.10.8", FlyoutForm.AppVersion);
     }
 
     [Fact]
@@ -337,5 +337,60 @@ public sealed class PowerMathTests
                 System.Drawing.Color.Gray, transparentBg: true, lightTaskbar: false);
             Assert.Equal(32, frame32.Width);
         }
+    }
+
+    [Fact]
+    public void FormatSensorValue_HandlesDiverseSensorTypesAndCompactTrayMode()
+    {
+        Assert.Equal("65°C", PowerCalculator.FormatSensorValue(65.2, "Temperature", useFahrenheit: false));
+        Assert.Equal("149°", PowerCalculator.FormatSensorValue(65.0, "Temperature", useFahrenheit: true, compact: true));
+        Assert.Equal("1450 RPM", PowerCalculator.FormatSensorValue(1450, "Fan", useFahrenheit: false));
+        Assert.Equal("1.5k", PowerCalculator.FormatSensorValue(1500, "Fan", useFahrenheit: false, compact: true));
+        Assert.Equal("4.2G", PowerCalculator.FormatSensorValue(4200, "Clock", useFahrenheit: false, compact: true));
+        Assert.Equal("2.5 MB/s", PowerCalculator.FormatSensorValue(2.5 * 1024 * 1024, "Throughput", useFahrenheit: false));
+        Assert.Equal("1.24 V", PowerCalculator.FormatSensorValue(1.238, "Voltage", useFahrenheit: false));
+        Assert.Equal("N/A", PowerCalculator.FormatSensorValue(null, "Fan", useFahrenheit: false));
+    }
+
+    [Fact]
+    public void TrayIconRenderer_FormatsCustomSensorMetric()
+    {
+        var snap = new TelemetrySnapshot
+        {
+            CustomSensors = [new CustomSensorReading("/lpc/0/fan/0", "CPU Fan", "Mainboard", "Fan", 1600)]
+        };
+        var settings = new AppSettings();
+        settings.SetTrayMetrics(TrayMetric.Custom, TrayMetric.None, "/lpc/0/fan/0", null);
+
+        var (text, _) = TrayIconRenderer.FormatMetric(snap, settings, TrayMetric.Custom, hideUnits: false, "/lpc/0/fan/0");
+        Assert.Equal("1.6k", text);
+    }
+
+    [Fact]
+    public void Settings_PinnedSensorsAreMachineScopedAndDeduplicated()
+    {
+        var s = new AppSettings();
+        s.SetPinnedSensors([new CustomSensorConfig { Id = "/nvme/0/temperature/0", Label = "SSD Temp", HardwareType = "Storage" }]);
+        s.SetTrayMetrics(TrayMetric.Custom, TrayMetric.CpuTemp, "/nvme/0/temperature/0", null);
+
+        Assert.Single(s.GetPinnedSensors());
+        Assert.Single(s.GetAllActiveCustomSensors());
+    }
+
+    [Fact]
+    public void ComputeSparklineWidth_ExpandsDynamicallyWithoutOverlap()
+    {
+        float shortStatW = FlyoutForm.ComputeSparklineWidth(368f, 120f, 1.0f);
+        float longStatW = FlyoutForm.ComputeSparklineWidth(368f, 210f, 1.0f);
+        float hugeStatW = FlyoutForm.ComputeSparklineWidth(368f, 340f, 1.0f);
+
+        Assert.True(shortStatW > longStatW);
+        Assert.True(shortStatW + 120f + 14f <= 368f);
+        Assert.True(longStatW + 210f + 14f <= 368f);
+        Assert.Equal(72f, hugeStatW);
+
+        // Scales proportionally on 150% DPI
+        float hidpiShortW = FlyoutForm.ComputeSparklineWidth(368f * 1.5f, 120f * 1.5f, 1.5f);
+        Assert.Equal(shortStatW * 1.5f, hidpiShortW, precision: 2);
     }
 }

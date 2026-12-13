@@ -9,6 +9,15 @@ using LibreHardwareMonitor.PawnIo;
 
 namespace WattMeter;
 
+public sealed record DiscoveredSensorInfo(
+    string Id,
+    string Label,
+    string HardwareName,
+    string HardwareType,
+    string SensorType,
+    double? Value,
+    bool IsTrackedByDefault = false);
+
 public sealed class SensorMonitor : IDisposable
 {
     [StructLayout(LayoutKind.Sequential)]
@@ -69,8 +78,10 @@ public sealed class SensorMonitor : IDisposable
     private double? _cachedFullCapacityWh;
     private double? _cachedBatteryVoltageV;
     private int _voltageSampleCounter;
+    private List<CustomSensorConfig> _activeCustomList = [];
+    private Dictionary<string, CustomSensorConfig> _activeCustomById = new(StringComparer.Ordinal);
 
-    public SensorMonitor(bool isElevated)
+    public SensorMonitor(bool isElevated, AppSettings? initialSettings = null)
     {
         _isElevated = isElevated;
         // Battery is read via fast Win32 CallNtPowerInformation / cached WMI instead of LHM polling.
@@ -97,6 +108,191 @@ public sealed class SensorMonitor : IDisposable
         }
 
         DetectStaticCapabilities();
+        if (initialSettings is not null)
+            SyncActiveCustomSensors(initialSettings);
+    }
+
+    public void SyncActiveCustomSensors(AppSettings settings)
+    {
+        lock (_readLock)
+        {
+            _activeCustomList = [.. settings.GetAllActiveCustomSensors()];
+            _activeCustomById = _activeCustomList.ToDictionary(s => s.Id, StringComparer.Ordinal);
+            ApplyLhmModuleFlagsLocked();
+        }
+    }
+
+    public IReadOnlyList<DiscoveredSensorInfo> DiscoverAllSensors(AppSettings settings)
+    {
+        TelemetrySnapshot snap;
+        lock (_readLock)
+        {
+            _activeCustomList = [.. settings.GetAllActiveCustomSensors()];
+            _activeCustomById = _activeCustomList.ToDictionary(s => s.Id, StringComparer.Ordinal);
+            snap = ReadCore(settings);
+        }
+
+        var result = new List<DiscoveredSensorInfo>();
+
+        lock (_readLock)
+        {
+            if (_lhmOpened)
+            {
+                try
+                {
+                    _computer.IsCpuEnabled = true;
+                    _computer.IsGpuEnabled = true;
+                    _computer.IsMotherboardEnabled = true;
+                    _computer.IsMemoryEnabled = true;
+                    _computer.IsStorageEnabled = true;
+                    _computer.IsNetworkEnabled = true;
+                    _computer.IsControllerEnabled = true;
+                    _computer.IsPsuEnabled = true;
+                    _computer.IsBatteryEnabled = true;
+
+                    // Two-pass update with a short pause so delta/rate sensors (Network Throughput, CPU Load, Disk Activity)
+                    // populate live readings on first scan.
+                    UpdateHardwareTree(_computer.Hardware);
+                    Thread.Sleep(50);
+
+                    foreach (IHardware hw in _computer.Hardware)
+                    {
+                        try
+                        {
+                            hw.Update();
+                            CollectSensorsRecursive(hw, hw.Name, hw.HardwareType.ToString(), result);
+                        }
+                        catch { }
+                    }
+                }
+                finally
+                {
+                    ApplyLhmModuleFlagsLocked();
+                }
+            }
+        }
+
+        AddBuiltInDiscoveredSensors(snap, result);
+        return result;
+    }
+
+    private static void UpdateHardwareTree(IEnumerable<IHardware> nodes)
+    {
+        foreach (IHardware hw in nodes)
+        {
+            try
+            {
+                hw.Update();
+                if (hw.SubHardware.Length > 0)
+                    UpdateHardwareTree(hw.SubHardware);
+            }
+            catch { }
+        }
+    }
+
+    private static void CollectSensorsRecursive(IHardware hw, string hwName, string hwType, List<DiscoveredSensorInfo> dest)
+    {
+        CollectSensors(hw, hwName, hwType, dest);
+        foreach (IHardware sub in hw.SubHardware)
+        {
+            sub.Update();
+            CollectSensorsRecursive(sub, $"{hwName} · {sub.Name}", hwType, dest);
+        }
+    }
+
+    private static void AddBuiltInDiscoveredSensors(TelemetrySnapshot s, List<DiscoveredSensorInfo> dest)
+    {
+        bool hasCpuPower = dest.Any(d => d.HardwareType == "Cpu" && d.SensorType == "Power");
+        bool hasCpuTemp = dest.Any(d => d.HardwareType == "Cpu" && d.SensorType == "Temperature");
+        string cpuHwName = dest.FirstOrDefault(d => d.HardwareType == "Cpu")?.HardwareName ?? s.CpuName;
+
+        if (!hasCpuPower && s.CpuPowerW.HasValue)
+            dest.Add(new("wattmeter/cpu/power", "CPU Package Power", cpuHwName, "Cpu", "Power", s.CpuPowerW, IsTrackedByDefault: true));
+        if (!hasCpuTemp && s.CpuTempC.HasValue)
+            dest.Add(new("wattmeter/cpu/temp", "CPU Package Temperature", cpuHwName, "Cpu", "Temperature", s.CpuTempC, IsTrackedByDefault: true));
+
+        if (!string.IsNullOrWhiteSpace(s.IgpuName) || s.IgpuPowerW.HasValue || s.IgpuTempC.HasValue)
+        {
+            string igpuHw = dest.FirstOrDefault(d => d.HardwareType is "GpuIntel" or "GpuAmd" && !IsLikelyDiscreteGpu(d.HardwareName))?.HardwareName ?? s.IgpuName ?? "Integrated GPU";
+            string igpuType = dest.FirstOrDefault(d => d.HardwareName == igpuHw)?.HardwareType ?? "GpuIntel";
+            bool hasIgpuPower = dest.Any(d => d.HardwareName == igpuHw && d.SensorType == "Power");
+            bool hasIgpuTemp = dest.Any(d => d.HardwareName == igpuHw && d.SensorType == "Temperature");
+
+            if (!hasIgpuPower && s.IgpuPowerW.HasValue)
+                dest.Add(new("wattmeter/igpu/power", "iGPU Power", igpuHw, igpuType, "Power", s.IgpuPowerW, IsTrackedByDefault: true));
+            if (!hasIgpuTemp && s.IgpuTempC.HasValue)
+                dest.Add(new("wattmeter/igpu/temp", "iGPU Temperature", igpuHw, igpuType, "Temperature", s.IgpuTempC, IsTrackedByDefault: true));
+        }
+
+        if (!string.IsNullOrWhiteSpace(s.DgpuName) || s.DgpuPowerW.HasValue || s.DgpuTempC.HasValue)
+        {
+            string dgpuHw = dest.FirstOrDefault(d => d.HardwareType is "GpuNvidia" or "GpuAmd" or "GpuIntel" && IsLikelyDiscreteGpu(d.HardwareName))?.HardwareName ?? s.DgpuName ?? "Discrete GPU";
+            string dgpuType = dest.FirstOrDefault(d => d.HardwareName == dgpuHw)?.HardwareType ?? "GpuNvidia";
+            bool hasDgpuPower = dest.Any(d => d.HardwareName == dgpuHw && d.SensorType == "Power");
+            bool hasDgpuTemp = dest.Any(d => d.HardwareName == dgpuHw && d.SensorType == "Temperature");
+
+            if (!hasDgpuPower && s.DgpuPowerW.HasValue)
+                dest.Add(new("wattmeter/dgpu/power", "dGPU Power", dgpuHw, dgpuType, "Power", s.DgpuPowerW, IsTrackedByDefault: true));
+            if (!hasDgpuTemp && s.DgpuTempC.HasValue)
+                dest.Add(new("wattmeter/dgpu/temp", "dGPU Temperature", dgpuHw, dgpuType, "Temperature", s.DgpuTempC, IsTrackedByDefault: true));
+        }
+
+        if (s.HasBattery)
+        {
+            string batHw = dest.FirstOrDefault(d => d.HardwareType == "Battery")?.HardwareName ?? "Battery";
+            dest.Add(new("wattmeter/battery/power", "Battery Drain / Gain", batHw, "Battery", "Power", s.BatteryPowerW, IsTrackedByDefault: true));
+            dest.Add(new("wattmeter/battery/percent", "Battery Charge", batHw, "Battery", "Level", s.BatteryChargePercent, IsTrackedByDefault: true));
+            if (s.BatteryVoltageV.HasValue)
+                dest.Add(new("wattmeter/battery/voltage", "Battery Voltage", batHw, "Battery", "Voltage", s.BatteryVoltageV, IsTrackedByDefault: true));
+        }
+
+        dest.Add(new("wattmeter/system/power", "Total System Power", "System Power", "System", "Power", s.TotalSystemPowerW, IsTrackedByDefault: true));
+        dest.Add(new("wattmeter/wall/power", "Wall Power", "System Power", "System", "Power", s.WallPowerW, IsTrackedByDefault: true));
+    }
+
+    private static void CollectSensors(IHardware hw, string hwName, string hwType, List<DiscoveredSensorInfo> dest)
+    {
+        foreach (ISensor s in hw.Sensors)
+        {
+            string id = s.Identifier.ToString();
+            double? val = s.Value is float f && !float.IsNaN(f) && !float.IsInfinity(f) ? f : null;
+            dest.Add(new DiscoveredSensorInfo(id, s.Name, hwName, hwType, s.SensorType.ToString(), val));
+        }
+    }
+
+    private void ApplyLhmModuleFlagsLocked()
+    {
+        if (!_lhmOpened) return;
+
+        bool mobo = false, mem = false, storage = false, net = false, ctrl = false, psu = false, batt = false;
+        foreach (var cfg in _activeCustomList)
+        {
+            string ht = cfg.HardwareType;
+            string id = cfg.Id;
+            if (ht.Equals("Motherboard", StringComparison.OrdinalIgnoreCase) || ht.Equals("SuperIO", StringComparison.OrdinalIgnoreCase) ||
+                id.StartsWith("/mainboard", StringComparison.OrdinalIgnoreCase) || id.StartsWith("/lpc", StringComparison.OrdinalIgnoreCase))
+                mobo = true;
+            else if (ht.Equals("Memory", StringComparison.OrdinalIgnoreCase) || id.StartsWith("/ram", StringComparison.OrdinalIgnoreCase))
+                mem = true;
+            else if (ht.Equals("Storage", StringComparison.OrdinalIgnoreCase) || id.StartsWith("/hdd", StringComparison.OrdinalIgnoreCase) || id.StartsWith("/nvme", StringComparison.OrdinalIgnoreCase))
+                storage = true;
+            else if (ht.Equals("Network", StringComparison.OrdinalIgnoreCase) || id.StartsWith("/nic", StringComparison.OrdinalIgnoreCase))
+                net = true;
+            else if (ht.Equals("Cooler", StringComparison.OrdinalIgnoreCase) || ht.Equals("EmbeddedController", StringComparison.OrdinalIgnoreCase) || id.StartsWith("/controller", StringComparison.OrdinalIgnoreCase))
+                ctrl = true;
+            else if (ht.Equals("Psu", StringComparison.OrdinalIgnoreCase) || id.StartsWith("/psu", StringComparison.OrdinalIgnoreCase))
+                psu = true;
+            else if (ht.Equals("Battery", StringComparison.OrdinalIgnoreCase) || id.StartsWith("/battery", StringComparison.OrdinalIgnoreCase))
+                batt = true;
+        }
+
+        _computer.IsMotherboardEnabled = mobo;
+        _computer.IsMemoryEnabled = mem;
+        _computer.IsStorageEnabled = storage;
+        _computer.IsNetworkEnabled = net;
+        _computer.IsControllerEnabled = ctrl;
+        _computer.IsPsuEnabled = psu;
+        _computer.IsBatteryEnabled = batt;
     }
 
     private void DetectStaticCapabilities()
@@ -171,13 +367,17 @@ public sealed class SensorMonitor : IDisposable
         double? dgpuPowerW = null;
         double? dgpuTempC = null;
 
+        bool hasCustom = _activeCustomList.Count > 0;
+        Dictionary<string, CustomSensorReading>? customFound = hasCustom ? new Dictionary<string, CustomSensorReading>(_activeCustomList.Count, StringComparer.Ordinal) : null;
+
         if (_lhmOpened)
         {
             try
             {
                 foreach (IHardware hw in _computer.Hardware)
                 {
-                    if (_lhmProbed)
+                    bool hwHasCustom = hasCustom && HardwareContainsAnySensor(hw, _activeCustomById);
+                    if (_lhmProbed && !hwHasCustom)
                     {
                         // Prune LHM nodes that yield zero power/temp telemetry (e.g. D3D-only iGPU or unsupported CPUID)
                         // so we don't burn CPU recalculating 16 core loads or D3D counters every tick.
@@ -185,10 +385,15 @@ public sealed class SensorMonitor : IDisposable
                             continue;
                         if (hw.HardwareType == HardwareType.GpuIntel && !_lhmIgpuProvidesTelemetry && !IsLikelyDiscreteIntel(hw.Name))
                             continue;
+                        if (hw.HardwareType is not (HardwareType.Cpu or HardwareType.GpuNvidia or HardwareType.GpuIntel or HardwareType.GpuAmd))
+                            continue;
                     }
 
                     hw.Update();
                     foreach (IHardware sub in hw.SubHardware) sub.Update();
+
+                    if (hwHasCustom && customFound is not null)
+                        ReadMatchingCustomSensors(hw, _activeCustomById, customFound);
 
                     switch (hw.HardwareType)
                     {
@@ -303,6 +508,21 @@ public sealed class SensorMonitor : IDisposable
             restWatts,
             settings.AdapterEfficiency);
 
+        if (hasCustom && customFound is not null)
+        {
+            PopulateBuiltInCustomSensors(
+                _activeCustomById, customFound,
+                cpuName, cpuPowerW, cpuTempC,
+                igpuName, igpuPowerW, igpuTempC,
+                dgpuName, dgpuPowerW, dgpuTempC,
+                battery.SignedPowerW, battery.ChargePercent, battery.VoltageV,
+                systemW, wallW);
+        }
+
+        CustomSensorReading[] customReadings = hasCustom
+            ? BuildCustomReadingList(_activeCustomList, customFound)
+            : [];
+
         return new TelemetrySnapshot
         {
             Timestamp = DateTime.UtcNow,
@@ -328,7 +548,8 @@ public sealed class SensorMonitor : IDisposable
             HardwareWallPowerW = hwWallW,
             WallPowerW = wallW,
             WallPowerIsEstimated = wallEstimated,
-            TotalSystemPowerW = systemW
+            TotalSystemPowerW = systemW,
+            CustomSensors = customReadings
         };
     }
 
@@ -434,6 +655,101 @@ public sealed class SensorMonitor : IDisposable
         double? RemainingWh,
         double? ChargePercent,
         TimeSpan? OsEta);
+
+    private static bool HardwareContainsAnySensor(IHardware hw, Dictionary<string, CustomSensorConfig> activeById)
+    {
+        foreach (ISensor s in hw.Sensors)
+        {
+            if (activeById.ContainsKey(s.Identifier.ToString()))
+                return true;
+        }
+        foreach (IHardware sub in hw.SubHardware)
+        {
+            foreach (ISensor s in sub.Sensors)
+            {
+                if (activeById.ContainsKey(s.Identifier.ToString()))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static void ReadMatchingCustomSensors(
+        IHardware hw,
+        Dictionary<string, CustomSensorConfig> activeById,
+        Dictionary<string, CustomSensorReading> dest)
+    {
+        foreach (ISensor s in hw.Sensors)
+        {
+            string id = s.Identifier.ToString();
+            if (activeById.TryGetValue(id, out var cfg))
+            {
+                double? val = s.Value is float f && !float.IsNaN(f) && !float.IsInfinity(f) ? f : null;
+                string label = string.IsNullOrWhiteSpace(cfg.Label) ? s.Name : cfg.Label;
+                dest[id] = new CustomSensorReading(id, label, hw.Name, s.SensorType.ToString(), val);
+            }
+        }
+        foreach (IHardware sub in hw.SubHardware)
+        {
+            foreach (ISensor s in sub.Sensors)
+            {
+                string id = s.Identifier.ToString();
+                if (activeById.TryGetValue(id, out var cfg))
+                {
+                    double? val = s.Value is float f && !float.IsNaN(f) && !float.IsInfinity(f) ? f : null;
+                    string label = string.IsNullOrWhiteSpace(cfg.Label) ? s.Name : cfg.Label;
+                    dest[id] = new CustomSensorReading(id, label, $"{hw.Name} · {sub.Name}", s.SensorType.ToString(), val);
+                }
+            }
+        }
+    }
+
+    private static void PopulateBuiltInCustomSensors(
+        Dictionary<string, CustomSensorConfig> activeById,
+        Dictionary<string, CustomSensorReading> dest,
+        string cpuName, double? cpuPowerW, double? cpuTempC,
+        string? igpuName, double? igpuPowerW, double? igpuTempC,
+        string? dgpuName, double? dgpuPowerW, double? dgpuTempC,
+        double? battPowerW, double? battPct, double? battVoltageV,
+        double? systemW, double? wallW)
+    {
+        void TryAdd(string id, string defaultLabel, string hwName, string sensorType, double? val)
+        {
+            if (activeById.TryGetValue(id, out var cfg))
+            {
+                string label = string.IsNullOrWhiteSpace(cfg.Label) ? defaultLabel : cfg.Label;
+                dest[id] = new CustomSensorReading(id, label, hwName, sensorType, val);
+            }
+        }
+
+        TryAdd("wattmeter/cpu/power", "CPU Package Power", cpuName, "Power", cpuPowerW);
+        TryAdd("wattmeter/cpu/temp", "CPU Package Temperature", cpuName, "Temperature", cpuTempC);
+        TryAdd("wattmeter/igpu/power", "iGPU Power", igpuName ?? "Integrated GPU", "Power", igpuPowerW);
+        TryAdd("wattmeter/igpu/temp", "iGPU Temperature", igpuName ?? "Integrated GPU", "Temperature", igpuTempC);
+        TryAdd("wattmeter/dgpu/power", "dGPU Power", dgpuName ?? "Discrete GPU", "Power", dgpuPowerW);
+        TryAdd("wattmeter/dgpu/temp", "dGPU Temperature", dgpuName ?? "Discrete GPU", "Temperature", dgpuTempC);
+        TryAdd("wattmeter/battery/power", "Battery Drain / Gain", "Battery", "Power", battPowerW);
+        TryAdd("wattmeter/battery/percent", "Battery Charge", "Battery", "Level", battPct);
+        TryAdd("wattmeter/battery/voltage", "Battery Voltage", "Battery", "Voltage", battVoltageV);
+        TryAdd("wattmeter/system/power", "Total System Power", "System", "Power", systemW);
+        TryAdd("wattmeter/wall/power", "Wall Power", "System", "Power", wallW);
+    }
+
+    private static CustomSensorReading[] BuildCustomReadingList(
+        List<CustomSensorConfig> activeList,
+        Dictionary<string, CustomSensorReading>? found)
+    {
+        var arr = new CustomSensorReading[activeList.Count];
+        for (int i = 0; i < activeList.Count; i++)
+        {
+            CustomSensorConfig cfg = activeList[i];
+            if (found is not null && found.TryGetValue(cfg.Id, out var reading))
+                arr[i] = reading;
+            else
+                arr[i] = new CustomSensorReading(cfg.Id, cfg.Label, cfg.HardwareName, cfg.SensorType, null);
+        }
+        return arr;
+    }
 
     private static IEnumerable<ISensor> EnumerateSensors(IHardware hw, SensorType type)
     {
