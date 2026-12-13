@@ -210,7 +210,7 @@ public sealed class SettingsForm : Form
         cancelBtn.Anchor = AnchorStyles.Right;
         cancelBtn.Click += (_, _) => Close();
 
-        var saveBtn = CreateButton("Save & Apply", AccentBlue, Color.White, "Save and apply settings");
+        var saveBtn = CreateButton("Save", AccentBlue, Color.White, "Save and apply settings");
         saveBtn.Margin = new Padding(8, 0, 0, 0);
         saveBtn.Click += (_, _) => SaveAndApply();
 
@@ -387,7 +387,8 @@ public sealed class SettingsForm : Form
         cb.DrawItem += (_, e) =>
         {
             if (e.Index < 0) return;
-            bool selected = (e.State & DrawItemState.Selected) != 0;
+            bool isEditBox = (e.State & DrawItemState.ComboBoxEdit) != 0;
+            bool selected = !isEditBox && (e.State & DrawItemState.Selected) != 0;
             using var bg = new SolidBrush(selected ? AccentBlue : InputBg);
             e.Graphics.FillRectangle(bg, e.Bounds);
             string text = cb.Items[e.Index]?.ToString() ?? "";
@@ -562,6 +563,7 @@ public sealed class SettingsForm : Form
             Controls.Add(bottomBar);
             AcceptButton = okBtn;
             CancelButton = cancelBtn;
+            ActiveControl = _listControl;
 
             LoadSensors();
         }
@@ -966,7 +968,7 @@ public sealed class SettingsForm : Form
 
                         string countText = selInGroup > 0
                             ? $"{selInGroup}/{row.Group.Sensors.Count} selected"
-                            : $"{row.Group.Sensors.Count}";
+                            : row.Group.Sensors.Count == 1 ? "1 sensor" : $"{row.Group.Sensors.Count} sensors";
 
                         g.DrawString($"{chevron}  {row.Group.Title}", hdrFont, titleBrush, new RectangleF(padX, y, contentW - padX * 2 - 95 * scale, row.Height), leftCenterFmt);
                         g.DrawString(countText, hdrCountFont, selInGroup > 0 ? liveValBrush : subBrush, new RectangleF(contentW - 105 * scale, y, 95 * scale - padX + 10 * scale, row.Height), rightFmt);
