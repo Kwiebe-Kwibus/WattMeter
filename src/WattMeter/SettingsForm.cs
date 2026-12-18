@@ -1,47 +1,16 @@
-using System.Runtime.InteropServices;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
 
 namespace WattMeter;
 
-public sealed class SettingsForm : Form
+public sealed class SettingsPanel : Control
 {
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
-
-    private readonly AppSettings _settings;
-    private readonly bool _isElevated;
-    private readonly Func<IReadOnlyList<DiscoveredSensorInfo>> _discoverSensors;
-    private readonly Action _onApplied;
-    private readonly Func<bool> _onRestartElevated;
-    private List<CustomSensorConfig> _pendingPinned;
-
-    private readonly ComboBox _topCombo;
-    private readonly ComboBox _bottomCombo;
-    private readonly Label _pinnedSummaryLabel;
-    private readonly CheckBox _hideUnitsCheck;
-    private readonly CheckBox _transparentTrayCheck;
-    private readonly ComboBox _pollCombo;
-    private readonly ComboBox _unitCombo;
-    private readonly CheckBox _smoothingCheck;
-    private readonly CheckBox _autostartCheck;
-    private readonly NumericUpDown _efficiencyNum;
-    private readonly CheckBox _autoRestCheck;
-    private readonly NumericUpDown _restNum;
-
-    private static readonly Color BgColor = Color.FromArgb(18, 21, 28);
-    private static readonly Color InputBg = Color.FromArgb(28, 34, 46);
-    private static readonly Color AccentBlue = Color.FromArgb(37, 99, 235);
-    private static readonly Color TextPrimary = Color.FromArgb(241, 245, 249);
-    private static readonly Color TextMuted = Color.FromArgb(148, 163, 184);
-
     private sealed record MetricChoice(TrayMetric Value, string Label, string? CustomSensorId = null)
     {
         public override string ToString() => Label;
     }
 
-    private sealed record IntChoice(int Value, string Label)
-    {
-        public override string ToString() => Label;
-    }
+    private sealed record RowInfo(string Label, int Y, int Height, bool IsLastInCard, Control? PrimaryControl, Control? SecondaryControl = null);
 
     private static readonly MetricChoice[] MetricChoices =
     [
@@ -58,235 +27,250 @@ public sealed class SettingsForm : Form
         new(TrayMetric.None, "Blank / Hide Line")
     ];
 
-    public SettingsForm(
+    private readonly AppSettings _settings;
+    private readonly bool _isElevated;
+    private readonly Action _onSettingsChanged;
+    private readonly Action _onOpenSensorPicker;
+    private readonly Func<bool> _onRestartElevated;
+    private readonly Action<bool> _onSuppressDeactivate;
+
+    private readonly AppleDropdown _topDrop;
+    private readonly AppleDropdown _bottomDrop;
+    private readonly AppleToggleSwitch _hideUnitsToggle;
+    private readonly AppleToggleSwitch _transparentToggle;
+    private readonly AppleButton _manageSensorsBtn;
+    private readonly AppleSegmentedControl _pollSeg;
+    private readonly AppleSegmentedControl _unitSeg;
+    private readonly AppleToggleSwitch _smoothToggle;
+    private readonly AppleToggleSwitch _autostartToggle;
+    private readonly AppleStepper _efficiencyStepper;
+    private readonly AppleToggleSwitch _autoRestToggle;
+    private readonly AppleStepper _restStepper;
+
+    private readonly List<(RectangleF Rect, int RowCount)> _cards = [];
+    private readonly List<RowInfo> _rows = [];
+    private int _scrollY;
+    private int _totalHeight;
+    private bool _loading;
+    private bool _draggingThumb;
+    private int _dragStartMouseY;
+    private int _dragStartScrollY;
+
+    public SettingsPanel(
         AppSettings settings,
         bool isElevated,
-        Func<IReadOnlyList<DiscoveredSensorInfo>> discoverSensors,
-        Action onApplied,
-        Func<bool> onRestartElevated)
+        Action onSettingsChanged,
+        Action onOpenSensorPicker,
+        Func<bool> onRestartElevated,
+        Action<bool> onSuppressDeactivate)
     {
         _settings = settings;
         _isElevated = isElevated;
-        _discoverSensors = discoverSensors;
-        _onApplied = onApplied;
+        _onSettingsChanged = onSettingsChanged;
+        _onOpenSensorPicker = onOpenSensorPicker;
         _onRestartElevated = onRestartElevated;
-        _pendingPinned = [.. settings.GetPinnedSensors()];
+        _onSuppressDeactivate = onSuppressDeactivate;
 
-        Text = $"WattMeter v{FlyoutForm.AppVersion} — Settings";
-        AutoScaleMode = AutoScaleMode.Dpi;
-        FormBorderStyle = FormBorderStyle.FixedDialog;
-        MaximizeBox = false;
-        MinimizeBox = false;
-        StartPosition = FormStartPosition.CenterScreen;
-        BackColor = BgColor;
-        ForeColor = TextPrimary;
-        Font = new Font("Segoe UI", 9.5f);
-        Padding = new Padding(16);
-        AutoSize = true;
-        AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        BackColor = AppleTheme.BgWindow;
 
-        var layout = new TableLayoutPanel
+        _topDrop = new AppleDropdown { AccessibleName = "Tray icon top line metric" };
+        _bottomDrop = new AppleDropdown { AccessibleName = "Tray icon bottom line metric" };
+        _topDrop.MenuOpened += (_, _) => _onSuppressDeactivate(true);
+        _topDrop.MenuClosed += (_, _) => _onSuppressDeactivate(false);
+        _bottomDrop.MenuOpened += (_, _) => _onSuppressDeactivate(true);
+        _bottomDrop.MenuClosed += (_, _) => _onSuppressDeactivate(false);
+        _topDrop.SelectedIndexChanged += (_, _) => ApplyTrayMetrics();
+        _bottomDrop.SelectedIndexChanged += (_, _) => ApplyTrayMetrics();
+
+        _hideUnitsToggle = new AppleToggleSwitch { AccessibleName = "Hide unit suffixes in tray" };
+        _hideUnitsToggle.CheckedChanged += (_, _) =>
         {
-            ColumnCount = 2,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Dock = DockStyle.Fill
+            if (_loading) return;
+            _settings.HideTrayUnits = _hideUnitsToggle.Checked;
+            SaveAndNotify();
         };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
-        _topCombo = CreateDarkCombo(MetricChoices, "Tray icon top line metric");
-        _bottomCombo = CreateDarkCombo(MetricChoices, "Tray icon bottom line metric");
-        _pinnedSummaryLabel = new Label
+        _transparentToggle = new AppleToggleSwitch { AccessibleName = "Transparent tray background" };
+        _transparentToggle.CheckedChanged += (_, _) =>
         {
-            AutoSize = true,
-            ForeColor = TextMuted,
-            Anchor = AnchorStyles.Left,
-            Margin = new Padding(8, 6, 0, 6)
+            if (_loading) return;
+            _settings.TransparentTrayIcon = _transparentToggle.Checked;
+            SaveAndNotify();
         };
-        var pickSensorsBtn = CreateButton("Manage System Sensors...", InputBg, TextPrimary, "Pick additional hardware sensors");
-        pickSensorsBtn.Margin = new Padding(0, 4, 0, 4);
-        pickSensorsBtn.Click += (_, _) => OpenSensorPicker();
-        var sensorsPanel = new FlowLayoutPanel
+
+        _manageSensorsBtn = new AppleButton
         {
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.LeftToRight,
-            Margin = new Padding(0, 2, 0, 2)
+            Text = "Manage ›",
+            Variant = AppleButtonVariant.Default,
+            AccessibleName = "Manage custom system sensors"
         };
-        sensorsPanel.Controls.Add(pickSensorsBtn);
-        sensorsPanel.Controls.Add(_pinnedSummaryLabel);
-        _hideUnitsCheck = CreateCheck("Hide unit suffixes in tray (e.g. 17 instead of 17W)", "Hide unit suffixes in tray");
-        _transparentTrayCheck = CreateCheck("Transparent tray background (larger numbers)", "Transparent tray background");
-        _pollCombo = CreateDarkCombo(new IntChoice[]
+        _manageSensorsBtn.Click += (_, _) => _onOpenSensorPicker();
+
+        _pollSeg = new AppleSegmentedControl { AccessibleName = "Sensor polling interval" };
+        _pollSeg.SetSegments("1s", "2s", "5s");
+        _pollSeg.SelectedIndexChanged += (_, _) =>
         {
-            new(1000, "1 second"),
-            new(2000, "2 seconds (Default)"),
-            new(5000, "5 seconds")
-        }, "Sensor polling interval");
-        _unitCombo = CreateDarkCombo(new[] { "Celsius (°C)", "Fahrenheit (°F)" }, "Temperature unit");
+            if (_loading) return;
+            _settings.PollIntervalMs = _pollSeg.SelectedIndex switch { 0 => 1000, 2 => 5000, _ => 2000 };
+            SaveAndNotify();
+        };
 
-        _smoothingCheck = CreateCheck("Smooth readings (3-sample EMA)", "Smooth readings");
-        _autostartCheck = CreateCheck("Start with Windows (Silent / No UAC)", "Start with Windows without UAC");
+        _unitSeg = new AppleSegmentedControl { AccessibleName = "Temperature unit" };
+        _unitSeg.SetSegments("°C", "°F");
+        _unitSeg.SelectedIndexChanged += (_, _) =>
+        {
+            if (_loading) return;
+            _settings.UseFahrenheit = _unitSeg.SelectedIndex == 1;
+            SaveAndNotify();
+        };
 
-        _efficiencyNum = new NumericUpDown
+        _smoothToggle = new AppleToggleSwitch { AccessibleName = "Smooth readings (3-sample EMA)" };
+        _smoothToggle.CheckedChanged += (_, _) =>
+        {
+            if (_loading) return;
+            _settings.SmoothingEnabled = _smoothToggle.Checked;
+            SaveAndNotify();
+        };
+
+        _autostartToggle = new AppleToggleSwitch { AccessibleName = "Start with Windows without UAC" };
+        _autostartToggle.CheckedChanged += (_, _) => OnAutostartToggled();
+
+        _efficiencyStepper = new AppleStepper
         {
             Minimum = 50,
             Maximum = 100,
-            AutoSize = true,
-            MinimumSize = new Size(90, 0),
-            BackColor = InputBg,
-            ForeColor = TextPrimary,
-            BorderStyle = BorderStyle.FixedSingle,
+            Step = 1,
+            Suffix = "%",
             AccessibleName = "Adapter efficiency percentage"
         };
+        _efficiencyStepper.ValueChanged += (_, _) =>
+        {
+            if (_loading) return;
+            _settings.AdapterEfficiency = _efficiencyStepper.Value / 100.0;
+            SaveAndNotify();
+        };
 
-        _autoRestCheck = CreateCheck("Auto (8W laptop / 25W desktop)", "Auto system base power");
-        _restNum = new NumericUpDown
+        _autoRestToggle = new AppleToggleSwitch { AccessibleName = "Auto system base power" };
+        _autoRestToggle.CheckedChanged += (_, _) =>
+        {
+            if (_loading) return;
+            _settings.RestOfSystemWatts = _autoRestToggle.Checked ? null : (_restStepper?.Value ?? 8.0);
+            LayoutRows();
+            SaveAndNotify();
+        };
+
+        _restStepper = new AppleStepper
         {
             Minimum = 0,
             Maximum = 150,
-            DecimalPlaces = 1,
-            Increment = 1,
-            AutoSize = true,
-            MinimumSize = new Size(90, 0),
-            BackColor = InputBg,
-            ForeColor = TextPrimary,
-            BorderStyle = BorderStyle.FixedSingle,
+            Step = 1,
+            Suffix = "W",
             AccessibleName = "System base power in watts"
         };
-        _autoRestCheck.CheckedChanged += (_, _) => _restNum.Visible = !_autoRestCheck.Checked;
-
-        int row = 0;
-        AddRow(layout, row++, "Tray Icon — Top Line:", _topCombo);
-        AddRow(layout, row++, "Tray Icon — Bottom Line:", _bottomCombo);
-        AddRow(layout, row++, "System Sensors:", sensorsPanel);
-        AddRow(layout, row++, "Tray Readability:", _hideUnitsCheck);
-        AddRow(layout, row++, "Tray Style:", _transparentTrayCheck);
-        AddRow(layout, row++, "Poll Interval:", _pollCombo);
-        AddRow(layout, row++, "Temperature Unit:", _unitCombo);
-        AddRow(layout, row++, "Smoothing:", _smoothingCheck);
-        AddRow(layout, row++, "Startup:", _autostartCheck);
-        AddRow(layout, row++, "Adapter Efficiency (%):", _efficiencyNum);
-
-        var restPanel = new FlowLayoutPanel
+        _restStepper.ValueChanged += (_, _) =>
         {
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = true,
-            Margin = new Padding(0, 4, 0, 4)
+            if (_loading || _autoRestToggle.Checked) return;
+            _settings.RestOfSystemWatts = _restStepper.Value;
+            SaveAndNotify();
         };
-        restPanel.Controls.Add(_autoRestCheck);
-        restPanel.Controls.Add(_restNum);
-        AddRow(layout, row++, "System Base Power (W):", restPanel);
 
-        if (!_isElevated)
-        {
-            var warn = new Label
-            {
-                Text = "Running without Admin: enabling Windows autostart requires Administrator.",
-                ForeColor = Color.FromArgb(251, 191, 36),
-                AutoSize = true,
-                Margin = new Padding(0, 6, 0, 2)
-            };
-            layout.Controls.Add(warn, 0, row);
-            layout.SetColumnSpan(warn, 2);
-            row++;
-        }
+        Controls.AddRange([
+            _topDrop, _bottomDrop, _hideUnitsToggle, _transparentToggle,
+            _manageSensorsBtn, _pollSeg, _unitSeg, _smoothToggle,
+            _autostartToggle, _efficiencyStepper, _autoRestToggle, _restStepper
+        ]);
 
-        // Action Buttons
-        var btnBar = new TableLayoutPanel
-        {
-            ColumnCount = 2,
-            Dock = DockStyle.Fill,
-            AutoSize = true,
-            Margin = new Padding(0, 14, 0, 0)
-        };
-        btnBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        btnBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-
-        var cancelBtn = CreateButton("Cancel", InputBg, TextPrimary, "Cancel changes");
-        cancelBtn.Anchor = AnchorStyles.Right;
-        cancelBtn.Click += (_, _) => Close();
-
-        var saveBtn = CreateButton("Save", AccentBlue, Color.White, "Save and apply settings");
-        saveBtn.Margin = new Padding(8, 0, 0, 0);
-        saveBtn.Click += (_, _) => SaveAndApply();
-
-        btnBar.Controls.Add(cancelBtn, 0, 0);
-        btnBar.Controls.Add(saveBtn, 1, 0);
-
-        layout.Controls.Add(btnBar, 0, row);
-        layout.SetColumnSpan(btnBar, 2);
-
-        Controls.Add(layout);
-        AcceptButton = saveBtn;
-        CancelButton = cancelBtn;
-
-        LoadFromSettings();
+        RefreshFromSettings();
     }
 
-    protected override void OnHandleCreated(EventArgs e)
+    private float ScaleFactor => Math.Max(1.0f, DeviceDpi / 96f);
+    private int MaxScrollY => Math.Max(0, _totalHeight - Height);
+    private int ScrollbarWidth => (int)Math.Round(10 * ScaleFactor);
+
+    public void RefreshFromSettings()
     {
-        base.OnHandleCreated(e);
+        _loading = true;
         try
         {
-            int dark = 1;
-            DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));
+            RebuildDropdown(_topDrop);
+            RebuildDropdown(_bottomDrop);
+
+            (TrayMetric top, TrayMetric bottom) = _settings.GetEffectiveTrayMetrics();
+            SelectDropdownMetric(_topDrop, top, _settings.TrayTopCustomSensorId);
+            SelectDropdownMetric(_bottomDrop, bottom, _settings.TrayBottomCustomSensorId);
+
+            _hideUnitsToggle.Checked = _settings.HideTrayUnits;
+            _transparentToggle.Checked = _settings.TransparentTrayIcon;
+            _pollSeg.SelectedIndex = _settings.PollIntervalMs switch { 1000 => 0, 5000 => 2, _ => 1 };
+            _unitSeg.SelectedIndex = _settings.UseFahrenheit ? 1 : 0;
+            _smoothToggle.Checked = _settings.SmoothingEnabled;
+            _autostartToggle.Checked = StartupManager.IsSilentAutostartEnabled();
+            _efficiencyStepper.Value = Math.Round(_settings.AdapterEfficiency * 100.0);
+            _autoRestToggle.Checked = !_settings.RestOfSystemWatts.HasValue;
+            _restStepper.Value = _settings.RestOfSystemWatts ?? 8.0;
         }
-        catch { }
+        finally
+        {
+            _loading = false;
+        }
+
+        LayoutRows();
+        Invalidate();
     }
 
-    private void LoadFromSettings()
+    private void RebuildDropdown(AppleDropdown drop)
     {
-        RebuildMetricCombos();
-        (TrayMetric top, TrayMetric bottom) = _settings.GetEffectiveTrayMetrics();
-        SelectMetric(_topCombo, top, _settings.TrayTopCustomSensorId);
-        SelectMetric(_bottomCombo, bottom, _settings.TrayBottomCustomSensorId);
-        UpdatePinnedSummary();
-
-        for (int i = 0; i < _pollCombo.Items.Count; i++)
+        var items = new List<object>(MetricChoices);
+        foreach (var cs in _settings.GetPinnedSensors())
         {
-            if (_pollCombo.Items[i] is IntChoice ic && ic.Value == _settings.PollIntervalMs)
+            string hw = string.IsNullOrWhiteSpace(cs.HardwareName) ? "" : $" ({cs.HardwareName})";
+            items.Add(new MetricChoice(TrayMetric.Custom, $"Custom: {cs.Label}{hw}", cs.Id));
+        }
+        drop.SetItems(items);
+    }
+
+    private static void SelectDropdownMetric(AppleDropdown drop, TrayMetric target, string? customSensorId)
+    {
+        for (int i = 0; i < drop.Items.Count; i++)
+        {
+            if (drop.Items[i] is MetricChoice mc && mc.Value == target)
             {
-                _pollCombo.SelectedIndex = i;
-                break;
+                if (target != TrayMetric.Custom || mc.CustomSensorId == customSensorId)
+                {
+                    drop.SelectedIndex = i;
+                    return;
+                }
             }
         }
-
-        _unitCombo.SelectedIndex = _settings.UseFahrenheit ? 1 : 0;
-        _hideUnitsCheck.Checked = _settings.HideTrayUnits;
-        _transparentTrayCheck.Checked = _settings.TransparentTrayIcon;
-        _smoothingCheck.Checked = _settings.SmoothingEnabled;
-        _autostartCheck.Checked = StartupManager.IsSilentAutostartEnabled();
-        _efficiencyNum.Value = (decimal)Math.Round(_settings.AdapterEfficiency * 100);
-        _autoRestCheck.Checked = !_settings.RestOfSystemWatts.HasValue;
-        _restNum.Value = (decimal)(_settings.RestOfSystemWatts ?? 8.0);
-        _restNum.Visible = !_autoRestCheck.Checked;
+        if (drop.Items.Count > 0) drop.SelectedIndex = 0;
     }
 
-    private void SaveAndApply()
+    private void ApplyTrayMetrics()
     {
-        _settings.SetPinnedSensors(_pendingPinned);
-        if (_topCombo.SelectedItem is MetricChoice top && _bottomCombo.SelectedItem is MetricChoice bottom)
-            _settings.SetTrayMetrics(top.Value, bottom.Value, top.CustomSensorId, bottom.CustomSensorId);
-
-        if (_pollCombo.SelectedItem is IntChoice poll)
-            _settings.PollIntervalMs = poll.Value;
-
-        _settings.UseFahrenheit = _unitCombo.SelectedIndex == 1;
-        _settings.HideTrayUnits = _hideUnitsCheck.Checked;
-        _settings.TransparentTrayIcon = _transparentTrayCheck.Checked;
-        _settings.SmoothingEnabled = _smoothingCheck.Checked;
-        _settings.AdapterEfficiency = (double)_efficiencyNum.Value / 100.0;
-        _settings.RestOfSystemWatts = _autoRestCheck.Checked ? null : (double)_restNum.Value;
-        _settings.Save();
-
-        bool currentAuto = StartupManager.IsSilentAutostartEnabled();
-        if (_autostartCheck.Checked != currentAuto)
+        if (_loading) return;
+        if (_topDrop.SelectedItem is MetricChoice top && _bottomDrop.SelectedItem is MetricChoice bottom)
         {
-            if (!StartupManager.SetSilentAutostart(_autostartCheck.Checked, out string err))
+            _settings.SetTrayMetrics(top.Value, bottom.Value, top.CustomSensorId, bottom.CustomSensorId);
+            SaveAndNotify();
+        }
+    }
+
+    private void OnAutostartToggled()
+    {
+        if (_loading) return;
+        bool target = _autostartToggle.Checked;
+        bool current = StartupManager.IsSilentAutostartEnabled();
+        if (target == current) return;
+
+        if (!StartupManager.SetSilentAutostart(target, out string err))
+        {
+            _loading = true;
+            _autostartToggle.Checked = current;
+            _loading = false;
+
+            _onSuppressDeactivate(true);
+            try
             {
                 if (!_isElevated)
                 {
@@ -295,709 +279,825 @@ public sealed class SettingsForm : Form
                         "WattMeter Startup",
                         MessageBoxButtons.YesNo,
                         MessageBoxIcon.Information);
-                    if (res == DialogResult.Yes && _onRestartElevated())
-                        return;
-                    _autostartCheck.Checked = currentAuto;
+                    if (res == DialogResult.Yes)
+                        _onRestartElevated();
                 }
                 else
                 {
                     MessageBox.Show(err, "WattMeter Startup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    _autostartCheck.Checked = currentAuto;
                 }
-            }
-        }
-
-        _onApplied();
-        Close();
-    }
-
-    private void OpenSensorPicker()
-    {
-        using var picker = new SensorPickerForm(_discoverSensors, _pendingPinned, _settings.UseFahrenheit);
-        if (picker.ShowDialog(this) != DialogResult.OK)
-            return;
-
-        _pendingPinned = [.. picker.SelectedSensors];
-        UpdatePinnedSummary();
-
-        var curTop = _topCombo.SelectedItem as MetricChoice;
-        var curBot = _bottomCombo.SelectedItem as MetricChoice;
-        RebuildMetricCombos();
-        SelectMetric(_topCombo, curTop?.Value ?? TrayMetric.SystemWatts, curTop?.CustomSensorId);
-        SelectMetric(_bottomCombo, curBot?.Value ?? TrayMetric.CpuTemp, curBot?.CustomSensorId);
-    }
-
-    private void UpdatePinnedSummary()
-    {
-        _pinnedSummaryLabel.Text = _pendingPinned.Count == 0
-            ? "None pinned (zero extra polling)"
-            : $"{_pendingPinned.Count} pinned";
-    }
-
-    private void RebuildMetricCombos()
-    {
-        RebuildCombo(_topCombo);
-        RebuildCombo(_bottomCombo);
-    }
-
-    private void RebuildCombo(ComboBox combo)
-    {
-        combo.Items.Clear();
-        foreach (var mc in MetricChoices)
-            combo.Items.Add(mc);
-        foreach (var cs in _pendingPinned)
-        {
-            string hw = string.IsNullOrWhiteSpace(cs.HardwareName) ? "" : $" ({cs.HardwareName})";
-            combo.Items.Add(new MetricChoice(TrayMetric.Custom, $"Custom: {cs.Label}{hw}", cs.Id));
-        }
-    }
-
-    private static void SelectMetric(ComboBox combo, TrayMetric target, string? customSensorId)
-    {
-        for (int i = 0; i < combo.Items.Count; i++)
-        {
-            if (combo.Items[i] is MetricChoice mc && mc.Value == target)
-            {
-                if (target != TrayMetric.Custom || mc.CustomSensorId == customSensorId)
-                {
-                    combo.SelectedIndex = i;
-                    return;
-                }
-            }
-        }
-        combo.SelectedIndex = 0;
-    }
-
-    private static ComboBox CreateDarkCombo<T>(IEnumerable<T> items, string accessibleName) where T : notnull
-    {
-        var cb = new ComboBox
-        {
-            DropDownStyle = ComboBoxStyle.DropDownList,
-            DrawMode = DrawMode.OwnerDrawFixed,
-            BackColor = InputBg,
-            ForeColor = TextPrimary,
-            FlatStyle = FlatStyle.Flat,
-            Anchor = AnchorStyles.Left | AnchorStyles.Right,
-            MinimumSize = new Size(220, 0),
-            Margin = new Padding(0, 4, 0, 4),
-            AccessibleName = accessibleName
-        };
-        foreach (var item in items) cb.Items.Add(item);
-
-        cb.DrawItem += (_, e) =>
-        {
-            if (e.Index < 0) return;
-            bool isEditBox = (e.State & DrawItemState.ComboBoxEdit) != 0;
-            bool selected = !isEditBox && (e.State & DrawItemState.Selected) != 0;
-            using var bg = new SolidBrush(selected ? AccentBlue : InputBg);
-            e.Graphics.FillRectangle(bg, e.Bounds);
-            string text = cb.Items[e.Index]?.ToString() ?? "";
-            var padded = new Rectangle(e.Bounds.X + 4, e.Bounds.Y, Math.Max(1, e.Bounds.Width - 4), e.Bounds.Height);
-            TextRenderer.DrawText(e.Graphics, text, cb.Font, padded, TextPrimary, TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
-            if ((e.State & DrawItemState.Focus) != 0)
-                ControlPaint.DrawFocusRectangle(e.Graphics, e.Bounds);
-        };
-
-        return cb;
-    }
-
-    private static CheckBox CreateCheck(string text, string accessibleName) => new()
-    {
-        Text = text,
-        AutoSize = true,
-        ForeColor = TextPrimary,
-        Margin = new Padding(0, 6, 8, 6),
-        AccessibleName = accessibleName
-    };
-
-    private static Button CreateButton(string text, Color bg, Color fg, string accessibleName)
-    {
-        var btn = new Button
-        {
-            Text = text,
-            AutoSize = true,
-            FlatStyle = FlatStyle.Flat,
-            BackColor = bg,
-            ForeColor = fg,
-            Padding = new Padding(10, 4, 10, 4),
-            AccessibleName = accessibleName
-        };
-        btn.FlatAppearance.BorderColor = Color.FromArgb(48, 56, 74);
-        btn.FlatAppearance.BorderSize = 1;
-        btn.FlatAppearance.MouseOverBackColor = ControlPaint.Light(bg, 0.15f);
-        btn.FlatAppearance.MouseDownBackColor = ControlPaint.Dark(bg, 0.1f);
-        return btn;
-    }
-
-    private static void AddRow(TableLayoutPanel layout, int row, string labelText, Control control)
-    {
-        var label = new Label
-        {
-            Text = labelText,
-            AutoSize = true,
-            ForeColor = TextMuted,
-            Anchor = AnchorStyles.Left,
-            Margin = new Padding(0, 6, 14, 6)
-        };
-        layout.Controls.Add(label, 0, row);
-        layout.Controls.Add(control, 1, row);
-    }
-
-    private sealed class SensorPickerForm : Form
-    {
-        private readonly Func<IReadOnlyList<DiscoveredSensorInfo>> _discover;
-        private readonly bool _useFahrenheit;
-        private readonly TextBox _filterBox;
-        private readonly SensorListControl _listControl;
-        private readonly Label _statusLabel;
-        private readonly Dictionary<string, CustomSensorConfig> _selected = new(StringComparer.Ordinal);
-        private IReadOnlyList<DiscoveredSensorInfo> _allSensors = [];
-
-        private static readonly Color PickerBg = Color.FromArgb(15, 18, 24);
-        private static readonly Color RowHoverBg = Color.FromArgb(26, 32, 44);
-        private static readonly Color RowSelectedBg = Color.FromArgb(24, 38, 64);
-        private static readonly Color DividerCol = Color.FromArgb(34, 41, 56);
-        private static readonly Color BorderCol = Color.FromArgb(46, 56, 76);
-
-        public IReadOnlyList<CustomSensorConfig> SelectedSensors => [.. _selected.Values];
-
-        public SensorPickerForm(
-            Func<IReadOnlyList<DiscoveredSensorInfo>> discover,
-            IEnumerable<CustomSensorConfig> initialSelected,
-            bool useFahrenheit)
-        {
-            _discover = discover;
-            _useFahrenheit = useFahrenheit;
-            foreach (var cfg in initialSelected)
-                _selected[cfg.Id] = cfg;
-
-            Text = "WattMeter — System Sensors";
-            AutoScaleMode = AutoScaleMode.Dpi;
-            FormBorderStyle = FormBorderStyle.Sizable;
-            Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
-            float initScale = Math.Max(1.0f, DeviceDpi / 96f);
-            MinimumSize = new Size((int)Math.Round(600 * initScale), (int)Math.Round(460 * initScale));
-            Size = new Size(
-                Math.Min((int)Math.Round(wa.Width * 0.85), (int)Math.Round(820 * initScale)),
-                Math.Min((int)Math.Round(wa.Height * 0.85), (int)Math.Round(680 * initScale)));
-            StartPosition = FormStartPosition.CenterParent;
-            BackColor = PickerBg;
-            ForeColor = TextPrimary;
-            Font = new Font("Segoe UI", 9.5f);
-            Padding = new Padding(14);
-
-            var topBar = new TableLayoutPanel { ColumnCount = 2, Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 0, 0, 10) };
-            topBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            topBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-
-            var searchWrap = new Panel
-            {
-                Dock = DockStyle.Fill,
-                BackColor = InputBg,
-                Padding = new Padding(8, 6, 8, 6),
-                AutoSize = true
-            };
-            searchWrap.Paint += (_, e) =>
-            {
-                using var pen = new Pen(BorderCol, 1f);
-                e.Graphics.DrawRectangle(pen, 0, 0, searchWrap.Width - 1, searchWrap.Height - 1);
-            };
-
-            _filterBox = new TextBox
-            {
-                Dock = DockStyle.Fill,
-                BackColor = InputBg,
-                ForeColor = TextPrimary,
-                BorderStyle = BorderStyle.None,
-                PlaceholderText = "Filter sensors (e.g. Fan, NVMe, Clock, Core, Network)...",
-                AccessibleName = "Filter system sensors"
-            };
-            _filterBox.TextChanged += (_, _) => PopulateList();
-            searchWrap.Controls.Add(_filterBox);
-
-            var rescanBtn = CreateButton("Rescan", InputBg, TextPrimary, "Rescan all hardware sensors");
-            rescanBtn.Margin = new Padding(8, 0, 0, 0);
-            rescanBtn.Click += (_, _) => LoadSensors();
-
-            topBar.Controls.Add(searchWrap, 0, 0);
-            topBar.Controls.Add(rescanBtn, 1, 0);
-
-            var listWrap = new Panel
-            {
-                Dock = DockStyle.Fill,
-                BackColor = PickerBg,
-                Padding = new Padding(1)
-            };
-            listWrap.Paint += (_, e) =>
-            {
-                using var pen = new Pen(BorderCol, 1f);
-                e.Graphics.DrawRectangle(pen, 0, 0, listWrap.Width - 1, listWrap.Height - 1);
-            };
-
-            _listControl = new SensorListControl(_selected, _useFahrenheit, OnSelectionChanged)
-            {
-                Dock = DockStyle.Fill,
-                AccessibleName = "System sensors list"
-            };
-            DpiChanged += (_, _) => _listControl.Invalidate();
-            listWrap.Controls.Add(_listControl);
-
-            var bottomBar = new TableLayoutPanel { ColumnCount = 3, Dock = DockStyle.Bottom, AutoSize = true, Margin = new Padding(0, 10, 0, 0) };
-            bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-
-            _statusLabel = new Label { AutoSize = true, ForeColor = TextMuted, Anchor = AnchorStyles.Left };
-            var cancelBtn = CreateButton("Cancel", InputBg, TextPrimary, "Cancel sensor selection");
-            cancelBtn.DialogResult = DialogResult.Cancel;
-            var okBtn = CreateButton("Use Selected", AccentBlue, Color.White, "Apply selected sensors");
-            okBtn.Margin = new Padding(8, 0, 0, 0);
-            okBtn.DialogResult = DialogResult.OK;
-
-            bottomBar.Controls.Add(_statusLabel, 0, 0);
-            bottomBar.Controls.Add(cancelBtn, 1, 0);
-            bottomBar.Controls.Add(okBtn, 2, 0);
-
-            Controls.Add(listWrap);
-            Controls.Add(topBar);
-            Controls.Add(bottomBar);
-            AcceptButton = okBtn;
-            CancelButton = cancelBtn;
-            ActiveControl = _listControl;
-
-            LoadSensors();
-        }
-
-        protected override void OnHandleCreated(EventArgs e)
-        {
-            base.OnHandleCreated(e);
-            try
-            {
-                int dark = 1;
-                DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));
-            }
-            catch { }
-        }
-
-        private void LoadSensors()
-        {
-            Cursor = Cursors.WaitCursor;
-            try
-            {
-                _allSensors = _discover();
-                PopulateList();
             }
             finally
             {
-                Cursor = Cursors.Default;
+                _onSuppressDeactivate(false);
+            }
+            return;
+        }
+
+        _onSettingsChanged();
+    }
+
+    private void SaveAndNotify()
+    {
+        _settings.Save();
+        _onSettingsChanged();
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        LayoutRows();
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        if (MaxScrollY <= 0) return;
+        int deltaPx = (int)Math.Round(-e.Delta / 120.0 * 48.0 * ScaleFactor);
+        int next = Math.Clamp(_scrollY + deltaPx, 0, MaxScrollY);
+        if (next != _scrollY)
+        {
+            _scrollY = next;
+            LayoutRows();
+            Invalidate();
+        }
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        Focus();
+        if (e.Button != MouseButtons.Left || MaxScrollY <= 0) return;
+
+        if (e.X >= Width - ScrollbarWidth - 4)
+        {
+            (int thumbY, int thumbH) = GetThumbMetrics();
+            if (e.Y >= thumbY && e.Y <= thumbY + thumbH)
+            {
+                _draggingThumb = true;
+                _dragStartMouseY = e.Y;
+                _dragStartScrollY = _scrollY;
+                Capture = true;
+                return;
+            }
+
+            double ratio = Math.Clamp((double)(e.Y - thumbH / 2) / Math.Max(1, Height - thumbH), 0.0, 1.0);
+            _scrollY = (int)Math.Round(ratio * MaxScrollY);
+            LayoutRows();
+            Invalidate();
+        }
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (_draggingThumb && MaxScrollY > 0)
+        {
+            (_, int thumbH) = GetThumbMetrics();
+            int trackRange = Math.Max(1, Height - thumbH);
+            int dy = e.Y - _dragStartMouseY;
+            _scrollY = Math.Clamp(_dragStartScrollY + (int)Math.Round((double)dy / trackRange * MaxScrollY), 0, MaxScrollY);
+            LayoutRows();
+            Invalidate();
+        }
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (_draggingThumb)
+        {
+            _draggingThumb = false;
+            Capture = false;
+        }
+    }
+
+    private (int Y, int Height) GetThumbMetrics()
+    {
+        int total = Math.Max(1, _totalHeight);
+        int thumbH = Math.Max((int)Math.Round(24 * ScaleFactor), (int)Math.Round((double)Height / total * Height));
+        int maxThumbY = Math.Max(1, Height - thumbH);
+        int thumbY = MaxScrollY > 0 ? (int)Math.Round((double)_scrollY / MaxScrollY * maxThumbY) : 0;
+        return (thumbY, thumbH);
+    }
+
+    private void LayoutRows()
+    {
+        if (Width <= 20) return;
+
+        float s = ScaleFactor;
+        int rowH = (int)Math.Round(36 * s);
+        int cardGap = (int)Math.Round(8 * s);
+        int padX = (int)Math.Round(14 * s);
+        int cardPad = (int)Math.Round(12 * s);
+        int sbReserve = (int)Math.Round(10 * s);
+
+        int dropW = (int)Math.Round(178 * s);
+        int ctrlH = (int)Math.Round(26 * s);
+        int toggleW = (int)Math.Round(42 * s);
+        int toggleH = (int)Math.Round(24 * s);
+        int segPollW = (int)Math.Round(132 * s);
+        int segUnitW = (int)Math.Round(96 * s);
+        int stepperW = (int)Math.Round(108 * s);
+        int manageW = (int)Math.Round(88 * s);
+
+        // Compute total content height first so we know if scrollbar space is needed.
+        int powerRows = _autoRestToggle.Checked ? 3 : 4;
+        _totalHeight = (4 + 4 + powerRows) * rowH + cardGap * 2 + (int)Math.Round(4 * s);
+        _scrollY = Math.Clamp(_scrollY, 0, MaxScrollY);
+
+        int cardW = Width - padX * 2 - (MaxScrollY > 0 ? sbReserve : 0);
+        int rightEdge = padX + cardW - cardPad;
+
+        _cards.Clear();
+        _rows.Clear();
+
+        int y = 0;
+
+        void AddCard(Action populate)
+        {
+            int startY = y;
+            int countBefore = _rows.Count;
+            populate();
+            int rowCount = _rows.Count - countBefore;
+            _cards.Add((new RectangleF(padX, startY - _scrollY, cardW, rowCount * rowH), rowCount));
+            y += cardGap;
+        }
+
+        void AddRow(string label, Control ctrl, int ctrlW, int ctrlHeight, bool isLast = false)
+        {
+            int cy = y - _scrollY + (rowH - ctrlHeight) / 2;
+            ctrl.Bounds = new Rectangle(rightEdge - ctrlW, cy, ctrlW, ctrlHeight);
+            _rows.Add(new RowInfo(label, y, rowH, isLast, ctrl));
+            y += rowH;
+        }
+
+        AddCard(() =>
+        {
+            AddRow("Top tray line", _topDrop, dropW, ctrlH);
+            AddRow("Bottom tray line", _bottomDrop, dropW, ctrlH);
+            AddRow("Hide tray units", _hideUnitsToggle, toggleW, toggleH);
+            AddRow("Transparent tray", _transparentToggle, toggleW, toggleH, isLast: true);
+        });
+
+        AddCard(() =>
+        {
+            AddRow("System sensors", _manageSensorsBtn, manageW, ctrlH);
+            AddRow("Poll interval", _pollSeg, segPollW, ctrlH);
+            AddRow("Temperature unit", _unitSeg, segUnitW, ctrlH);
+            AddRow("Smooth readings (EMA)", _smoothToggle, toggleW, toggleH, isLast: true);
+        });
+
+        AddCard(() =>
+        {
+            AddRow("Start with Windows", _autostartToggle, toggleW, toggleH);
+            AddRow("Adapter efficiency", _efficiencyStepper, stepperW, ctrlH);
+            bool autoRest = _autoRestToggle.Checked;
+            AddRow("Auto base power", _autoRestToggle, toggleW, toggleH, isLast: autoRest);
+            _restStepper.Visible = !autoRest;
+            if (!autoRest)
+                AddRow("Base power", _restStepper, stepperW, ctrlH, isLast: true);
+        });
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.Clear(AppleTheme.BgWindow);
+        if (Width <= 4 || Height <= 4) return;
+
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+        float s = ScaleFactor;
+        float radius = 12f * s;
+        using var cardBrush = new SolidBrush(AppleTheme.BgCard);
+        using var borderPen = new Pen(AppleTheme.BorderSubtle, 1f);
+        using var divPen = new Pen(AppleTheme.DividerRow, 1f);
+
+        foreach (var (rect, _) in _cards)
+        {
+            if (rect.Bottom < 0 || rect.Top > Height) continue;
+            using var path = AppleTheme.RoundedRect(rect, radius);
+            g.FillPath(cardBrush, path);
+            g.DrawPath(borderPen, path);
+        }
+
+        int padX = (int)Math.Round(14 * s);
+        int cardPad = (int)Math.Round(12 * s);
+        using var labelFont = AppleTheme.CreateFont(11.5f, FontStyle.Regular, s);
+        using var metaFont = AppleTheme.CreateFont(10.5f, FontStyle.Regular, s);
+
+        foreach (var row in _rows)
+        {
+            int sy = row.Y - _scrollY;
+            if (sy + row.Height < 0 || sy > Height) continue;
+
+            if (!row.IsLastInCard && _cards.Count > 0)
+            {
+                float cardRight = _cards[0].Rect.Right - cardPad;
+                g.DrawLine(divPen, padX + cardPad, sy + row.Height - 1, cardRight, sy + row.Height - 1);
+            }
+
+            int ctrlLeft = row.PrimaryControl?.Left ?? (Width - padX - cardPad);
+            var labelRect = new Rectangle(padX + cardPad, sy, Math.Max(40, ctrlLeft - (padX + cardPad) - (int)Math.Round(8 * s)), row.Height);
+            TextRenderer.DrawText(
+                g,
+                row.Label,
+                labelFont,
+                labelRect,
+                AppleTheme.TextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+
+            if (row.PrimaryControl == _manageSensorsBtn)
+            {
+                int count = _settings.GetPinnedSensors().Count;
+                string badge = count == 0 ? "None" : $"{count} pinned";
+                var badgeRect = new Rectangle(padX + cardPad, sy, Math.Max(20, _manageSensorsBtn.Left - (padX + cardPad) - (int)Math.Round(10 * s)), row.Height);
+                TextRenderer.DrawText(
+                    g,
+                    badge,
+                    metaFont,
+                    badgeRect,
+                    count > 0 ? AppleTheme.AccentBlueText : AppleTheme.TextTertiary,
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
             }
         }
 
-        private void PopulateList()
+        if (MaxScrollY > 0)
         {
-            string filter = _filterBox.Text.Trim();
-            var filtered = new List<DiscoveredSensorInfo>(_allSensors.Count);
+            (int thumbY, int thumbH) = GetThumbMetrics();
+            float thumbW = Math.Max(4f, 6f * s);
+            float thumbX = Width - thumbW - 4f * s;
+            var thumbRect = new RectangleF(thumbX, thumbY + 2f, thumbW, Math.Max(12f, thumbH - 4f));
+            using var thumbPath = AppleTheme.RoundedRect(thumbRect, 3f * s);
+            using var thumbBrush = new SolidBrush(_draggingThumb ? AppleTheme.TextTertiary : Color.FromArgb(90, 255, 255, 255));
+            g.FillPath(thumbBrush, thumbPath);
+        }
+    }
+}
 
-            foreach (var s in _allSensors)
+public sealed class SensorPickerPanel : Control
+{
+    private readonly AppSettings _settings;
+    private readonly Func<IReadOnlyList<DiscoveredSensorInfo>> _discover;
+    private readonly Action _onPinnedChanged;
+    private readonly Panel _searchWrap;
+    private readonly TextBox _filterBox;
+    private readonly AppleButton _rescanBtn;
+    private readonly Panel _listWrap;
+    private readonly SensorListControl _listControl;
+    private readonly Dictionary<string, CustomSensorConfig> _selected = new(StringComparer.Ordinal);
+    private IReadOnlyList<DiscoveredSensorInfo> _allSensors = [];
+
+    public bool FilterBoxFocused => _filterBox.Focused;
+    public void ClearFilterFocus() => _listControl.Focus();
+
+    public SensorPickerPanel(
+        AppSettings settings,
+        Func<IReadOnlyList<DiscoveredSensorInfo>> discover,
+        Action onPinnedChanged)
+    {
+        _settings = settings;
+        _discover = discover;
+        _onPinnedChanged = onPinnedChanged;
+
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        BackColor = AppleTheme.BgWindow;
+
+        _searchWrap = new Panel
+        {
+            BackColor = AppleTheme.BgInput
+        };
+        _searchWrap.Paint += (_, e) =>
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            float s = ScaleFactor;
+            using var path = AppleTheme.RoundedRect(new RectangleF(0.5f, 0.5f, _searchWrap.Width - 1.5f, _searchWrap.Height - 1.5f), 8f * s);
+            using var pen = new Pen(AppleTheme.BorderInput, 1f);
+            e.Graphics.DrawPath(pen, path);
+        };
+
+        _filterBox = new TextBox
+        {
+            BackColor = AppleTheme.BgInput,
+            ForeColor = AppleTheme.TextPrimary,
+            BorderStyle = BorderStyle.None,
+            Font = AppleTheme.CreateUiFont(9.5f),
+            PlaceholderText = "Filter sensors (Fan, NVMe, Clock, Core)...",
+            AccessibleName = "Filter system sensors"
+        };
+        _filterBox.TextChanged += (_, _) => PopulateList();
+        _searchWrap.Controls.Add(_filterBox);
+
+        _rescanBtn = new AppleButton
+        {
+            Text = "Rescan",
+            Variant = AppleButtonVariant.Default,
+            AccessibleName = "Rescan all hardware sensors"
+        };
+        _rescanBtn.Click += (_, _) => LoadSensors();
+
+        _listWrap = new Panel
+        {
+            BackColor = AppleTheme.BgSurface,
+            Padding = new Padding(1)
+        };
+        _listWrap.Paint += (_, e) =>
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            float s = ScaleFactor;
+            using var path = AppleTheme.RoundedRect(new RectangleF(0.5f, 0.5f, _listWrap.Width - 1.5f, _listWrap.Height - 1.5f), 10f * s);
+            using var pen = new Pen(AppleTheme.BorderSubtle, 1f);
+            e.Graphics.DrawPath(pen, path);
+        };
+
+        _listControl = new SensorListControl(_selected, () => _settings.UseFahrenheit, OnSelectionChanged)
+        {
+            Dock = DockStyle.Fill,
+            AccessibleName = "System sensors list"
+        };
+        _listWrap.Controls.Add(_listControl);
+
+        Controls.AddRange([_searchWrap, _rescanBtn, _listWrap]);
+        MouseDown += (_, _) => _listControl.Focus();
+    }
+
+    private float ScaleFactor => Math.Max(1.0f, DeviceDpi / 96f);
+
+    public void LoadSensors()
+    {
+        _selected.Clear();
+        foreach (var cfg in _settings.GetPinnedSensors())
+            _selected[cfg.Id] = cfg;
+
+        Cursor = Cursors.WaitCursor;
+        try
+        {
+            _allSensors = _discover();
+            PopulateList();
+        }
+        finally
+        {
+            Cursor = Cursors.Default;
+        }
+        _listControl.Focus();
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        if (Width <= 20 || Height <= 20) return;
+
+        float s = ScaleFactor;
+        int padX = (int)Math.Round(14 * s);
+        int topH = (int)Math.Round(30 * s);
+        int rescanW = (int)Math.Round(66 * s);
+        int gap = (int)Math.Round(8 * s);
+        int statusH = (int)Math.Round(22 * s);
+
+        _rescanBtn.Bounds = new Rectangle(Width - padX - rescanW, 0, rescanW, topH);
+        _searchWrap.Bounds = new Rectangle(padX, 0, Math.Max(40, _rescanBtn.Left - gap - padX), topH);
+
+        int tbH = _filterBox.PreferredHeight;
+        int tbPadX = (int)Math.Round(10 * s);
+        _filterBox.Bounds = new Rectangle(tbPadX, Math.Max(2, (topH - tbH) / 2), Math.Max(20, _searchWrap.Width - tbPadX * 2), tbH);
+
+        int listTop = topH + (int)Math.Round(8 * s);
+        _listWrap.Bounds = new Rectangle(padX, listTop, Width - padX * 2, Math.Max(40, Height - listTop - statusH));
+        Invalidate();
+    }
+
+    private void PopulateList()
+    {
+        string filter = _filterBox.Text.Trim();
+        var filtered = new List<DiscoveredSensorInfo>(_allSensors.Count);
+
+        foreach (var s in _allSensors)
+        {
+            if (!string.IsNullOrEmpty(filter) &&
+                !s.Label.Contains(filter, StringComparison.OrdinalIgnoreCase) &&
+                !s.HardwareName.Contains(filter, StringComparison.OrdinalIgnoreCase) &&
+                !s.SensorType.Contains(filter, StringComparison.OrdinalIgnoreCase))
             {
-                if (!string.IsNullOrEmpty(filter) &&
-                    !s.Label.Contains(filter, StringComparison.OrdinalIgnoreCase) &&
-                    !s.HardwareName.Contains(filter, StringComparison.OrdinalIgnoreCase) &&
-                    !s.SensorType.Contains(filter, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-                filtered.Add(s);
+                continue;
             }
-
-            _listControl.SetItems(filtered, !string.IsNullOrEmpty(filter));
-            UpdateStatus();
+            filtered.Add(s);
         }
 
-        private void OnSelectionChanged() => UpdateStatus();
+        _listControl.SetItems(filtered, !string.IsNullOrEmpty(filter));
+        Invalidate(new Rectangle(0, Math.Max(0, Height - (int)Math.Round(24 * ScaleFactor)), Width, (int)Math.Round(24 * ScaleFactor)));
+    }
 
-        private void UpdateStatus() =>
-            _statusLabel.Text = $"{_selected.Count} selected · showing {_listControl.SensorCount} of {_allSensors.Count} sensors";
+    private void OnSelectionChanged()
+    {
+        _settings.SetPinnedSensors(_selected.Values);
+        _settings.Save();
+        _onPinnedChanged();
+        Invalidate(new Rectangle(0, Math.Max(0, Height - (int)Math.Round(24 * ScaleFactor)), Width, (int)Math.Round(24 * ScaleFactor)));
+    }
 
-        private sealed class SensorListControl : Control
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        if (Width <= 10 || Height <= 10) return;
+
+        float s = ScaleFactor;
+        int padX = (int)Math.Round(14 * s);
+        int statusH = (int)Math.Round(22 * s);
+        string status = $"{_selected.Count} selected · {_listControl.SensorCount} of {_allSensors.Count} sensors";
+        using var font = AppleTheme.CreateFont(10f, FontStyle.Regular, s);
+        var rect = new Rectangle(padX, Height - statusH, Width - padX * 2, statusH);
+        TextRenderer.DrawText(
+            e.Graphics,
+            status,
+            font,
+            rect,
+            AppleTheme.TextTertiary,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+    }
+
+    private sealed class SensorListControl : Control
+    {
+        private sealed record SensorGroup(string Key, string Title, string Category, List<DiscoveredSensorInfo> Sensors);
+        private readonly record struct RowEntry(bool IsHeader, SensorGroup? Group, DiscoveredSensorInfo? Sensor, int Y, int Height);
+
+        private readonly Dictionary<string, CustomSensorConfig> _selected;
+        private readonly Func<bool> _useFahrenheit;
+        private readonly Action _onChanged;
+        private readonly HashSet<string> _collapsedGroups = new(StringComparer.Ordinal);
+        private List<SensorGroup> _groups = [];
+        private List<RowEntry> _rows = [];
+        private int _totalHeight;
+        private int _scrollY;
+        private int _hoverIndex = -1;
+        private bool _draggingThumb;
+        private int _dragStartMouseY;
+        private int _dragStartScrollY;
+        private bool _forceExpandAll;
+
+        public int SensorCount { get; private set; }
+
+        public SensorListControl(Dictionary<string, CustomSensorConfig> selected, Func<bool> useFahrenheit, Action onChanged)
         {
-            private sealed record SensorGroup(string Key, string Title, string Category, List<DiscoveredSensorInfo> Sensors);
-            private readonly record struct RowEntry(bool IsHeader, SensorGroup? Group, DiscoveredSensorInfo? Sensor, int Y, int Height);
+            _selected = selected;
+            _useFahrenheit = useFahrenheit;
+            _onChanged = onChanged;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            BackColor = AppleTheme.BgSurface;
+        }
 
-            private readonly Dictionary<string, CustomSensorConfig> _selected;
-            private readonly bool _useFahrenheit;
-            private readonly Action _onChanged;
-            private readonly HashSet<string> _collapsedGroups = new(StringComparer.Ordinal);
-            private List<SensorGroup> _groups = [];
-            private List<RowEntry> _rows = [];
-            private int _totalHeight;
-            private int _scrollY;
-            private int _hoverIndex = -1;
-            private bool _draggingThumb;
-            private int _dragStartMouseY;
-            private int _dragStartScrollY;
-            private bool _forceExpandAll;
+        private float ScaleFactor => Math.Max(1.0f, DeviceDpi / 96f);
+        private int HeaderHeight => (int)Math.Round(32 * ScaleFactor);
+        private int SensorRowHeight => (int)Math.Round(48 * ScaleFactor);
+        private int ScrollbarWidth => (int)Math.Round(10 * ScaleFactor);
+        private int MaxScrollY => Math.Max(0, _totalHeight - Height);
 
-            public int SensorCount { get; private set; }
+        public void SetItems(IReadOnlyList<DiscoveredSensorInfo> items, bool forceExpandAll)
+        {
+            _forceExpandAll = forceExpandAll;
+            SensorCount = items.Count;
 
-            public SensorListControl(Dictionary<string, CustomSensorConfig> selected, bool useFahrenheit, Action onChanged)
+            var byGroup = new Dictionary<string, SensorGroup>(StringComparer.Ordinal);
+            foreach (var s in items)
             {
-                _selected = selected;
-                _useFahrenheit = useFahrenheit;
-                _onChanged = onChanged;
-                SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
-                BackColor = PickerBg;
+                string cat = FriendlyCategory(s.HardwareType);
+                string key = $"{s.HardwareType}|{s.HardwareName}";
+                if (!byGroup.TryGetValue(key, out var grp))
+                {
+                    grp = new SensorGroup(key, $"{s.HardwareName} · {cat}", cat, []);
+                    byGroup[key] = grp;
+                }
+                grp.Sensors.Add(s);
             }
 
-            private float ScaleFactor => Math.Max(1.0f, DeviceDpi / 96f);
-            private int HeaderHeight => (int)Math.Round(34 * ScaleFactor);
-            private int SensorRowHeight => (int)Math.Round(50 * ScaleFactor);
-            private int ScrollbarWidth => (int)Math.Round(10 * ScaleFactor);
-            private int MaxScrollY => Math.Max(0, _totalHeight - Height);
-
-            public void SetItems(IReadOnlyList<DiscoveredSensorInfo> items, bool forceExpandAll)
+            _groups = [.. byGroup.Values.OrderBy(g => GroupSortOrder(g.Sensors[0].HardwareType)).ThenBy(g => g.Title, StringComparer.OrdinalIgnoreCase)];
+            foreach (var grp in _groups)
             {
-                _forceExpandAll = forceExpandAll;
-                SensorCount = items.Count;
-
-                var byGroup = new Dictionary<string, SensorGroup>(StringComparer.Ordinal);
-                foreach (var s in items)
+                grp.Sensors.Sort((a, b) =>
                 {
-                    string cat = FriendlyCategory(s.HardwareType);
-                    string key = $"{s.HardwareType}|{s.HardwareName}";
-                    if (!byGroup.TryGetValue(key, out var grp))
-                    {
-                        string title = $"{s.HardwareName} · {cat}";
-                        grp = new SensorGroup(key, title, cat, []);
-                        byGroup[key] = grp;
-                    }
-                    grp.Sensors.Add(s);
-                }
-
-                _groups = [.. byGroup.Values.OrderBy(g => GroupSortOrder(g.Sensors[0].HardwareType)).ThenBy(g => g.Title, StringComparer.OrdinalIgnoreCase)];
-                foreach (var grp in _groups)
-                    grp.Sensors.Sort((a, b) =>
-                    {
-                        int t = SensorTypeOrder(a.SensorType).CompareTo(SensorTypeOrder(b.SensorType));
-                        return t != 0 ? t : StringComparer.OrdinalIgnoreCase.Compare(a.Label, b.Label);
-                    });
-
-                RebuildRows();
+                    int t = SensorTypeOrder(a.SensorType).CompareTo(SensorTypeOrder(b.SensorType));
+                    return t != 0 ? t : StringComparer.OrdinalIgnoreCase.Compare(a.Label, b.Label);
+                });
             }
 
-            private void RebuildRows()
+            RebuildRows();
+        }
+
+        private void RebuildRows()
+        {
+            int hdrH = HeaderHeight;
+            int rowH = SensorRowHeight;
+            var rows = new List<RowEntry>(_groups.Count + SensorCount);
+            int y = 0;
+
+            foreach (var grp in _groups)
             {
-                int hdrH = HeaderHeight;
-                int rowH = SensorRowHeight;
-                var rows = new List<RowEntry>(_groups.Count + SensorCount);
-                int y = 0;
+                rows.Add(new RowEntry(true, grp, null, y, hdrH));
+                y += hdrH;
 
-                foreach (var grp in _groups)
+                if (_forceExpandAll || !_collapsedGroups.Contains(grp.Key))
                 {
-                    rows.Add(new RowEntry(true, grp, null, y, hdrH));
-                    y += hdrH;
-
-                    if (_forceExpandAll || !_collapsedGroups.Contains(grp.Key))
+                    foreach (var s in grp.Sensors)
                     {
-                        foreach (var s in grp.Sensors)
-                        {
-                            rows.Add(new RowEntry(false, grp, s, y, rowH));
-                            y += rowH;
-                        }
+                        rows.Add(new RowEntry(false, grp, s, y, rowH));
+                        y += rowH;
                     }
                 }
+            }
 
-                _rows = rows;
-                _totalHeight = y;
-                _scrollY = Math.Clamp(_scrollY, 0, MaxScrollY);
-                _hoverIndex = -1;
+            _rows = rows;
+            _totalHeight = y;
+            _scrollY = Math.Clamp(_scrollY, 0, MaxScrollY);
+            _hoverIndex = -1;
+            Invalidate();
+        }
+
+        private static string FriendlyCategory(string hwType) => hwType switch
+        {
+            "WattMeter" => "Core",
+            "Cpu" => "CPU",
+            "GpuNvidia" or "GpuAmd" or "GpuIntel" => "GPU",
+            "Motherboard" or "SuperIO" => "Motherboard",
+            "Memory" => "Memory",
+            "Storage" => "Storage",
+            "Network" => "Network",
+            "Cooler" or "EmbeddedController" => "Controller",
+            "Psu" => "PSU",
+            "Battery" => "Battery",
+            _ => hwType
+        };
+
+        private static int GroupSortOrder(string hwType) => hwType switch
+        {
+            "Cpu" => 0,
+            "GpuNvidia" or "GpuAmd" or "GpuIntel" => 1,
+            "Battery" => 2,
+            "System" => 3,
+            "Memory" => 4,
+            "Storage" => 5,
+            "Network" => 6,
+            "Motherboard" or "SuperIO" => 7,
+            "Cooler" or "EmbeddedController" => 8,
+            "Psu" => 9,
+            _ => 10
+        };
+
+        private static int SensorTypeOrder(string sensorType) => sensorType switch
+        {
+            "Power" => 0,
+            "Temperature" => 1,
+            "Load" => 2,
+            "Clock" => 3,
+            "Fan" => 4,
+            "Throughput" => 5,
+            "Data" or "SmallData" => 6,
+            "Voltage" or "Current" => 7,
+            _ => 8
+        };
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            RebuildRows();
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            if (MaxScrollY <= 0) return;
+
+            int deltaPx = (int)Math.Round(-e.Delta / 120.0 * 64.0 * ScaleFactor);
+            int next = Math.Clamp(_scrollY + deltaPx, 0, MaxScrollY);
+            if (next != _scrollY)
+            {
+                _scrollY = next;
+                UpdateHoverFromPoint(PointToClient(Cursor.Position));
                 Invalidate();
             }
+        }
 
-            private static string FriendlyCategory(string hwType) => hwType switch
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (_draggingThumb && MaxScrollY > 0)
             {
-                "WattMeter" => "Core",
-                "Cpu" => "CPU",
-                "GpuNvidia" or "GpuAmd" or "GpuIntel" => "GPU",
-                "Motherboard" or "SuperIO" => "Motherboard",
-                "Memory" => "Memory",
-                "Storage" => "Storage",
-                "Network" => "Network",
-                "Cooler" or "EmbeddedController" => "Controller",
-                "Psu" => "PSU",
-                "Battery" => "Battery",
-                _ => hwType
-            };
-
-            private static int GroupSortOrder(string hwType) => hwType switch
-            {
-                "Cpu" => 0,
-                "GpuNvidia" or "GpuAmd" or "GpuIntel" => 1,
-                "Battery" => 2,
-                "System" => 3,
-                "Memory" => 4,
-                "Storage" => 5,
-                "Network" => 6,
-                "Motherboard" or "SuperIO" => 7,
-                "Cooler" or "EmbeddedController" => 8,
-                "Psu" => 9,
-                _ => 10
-            };
-
-            private static int SensorTypeOrder(string sensorType) => sensorType switch
-            {
-                "Power" => 0,
-                "Temperature" => 1,
-                "Load" => 2,
-                "Clock" => 3,
-                "Fan" => 4,
-                "Throughput" => 5,
-                "Data" or "SmallData" => 6,
-                "Voltage" or "Current" => 7,
-                _ => 8
-            };
-
-            protected override void OnResize(EventArgs e)
-            {
-                base.OnResize(e);
-                RebuildRows();
+                (_, int thumbH) = GetThumbMetrics();
+                int trackRange = Math.Max(1, Height - thumbH);
+                int dy = e.Y - _dragStartMouseY;
+                _scrollY = Math.Clamp(_dragStartScrollY + (int)Math.Round((double)dy / trackRange * MaxScrollY), 0, MaxScrollY);
+                Invalidate();
+                return;
             }
 
-            protected override void OnMouseWheel(MouseEventArgs e)
-            {
-                base.OnMouseWheel(e);
-                if (MaxScrollY <= 0) return;
+            if (UpdateHoverFromPoint(e.Location))
+                Invalidate();
+        }
 
-                // Proportional pixel scroll works smoothly for both discrete mouse wheels and precision touchpads.
-                int deltaPx = (int)Math.Round(-e.Delta / 120.0 * 64.0 * ScaleFactor);
-                int next = Math.Clamp(_scrollY + deltaPx, 0, MaxScrollY);
-                if (next != _scrollY)
-                {
-                    _scrollY = next;
-                    UpdateHoverFromPoint(PointToClient(Cursor.Position));
-                    Invalidate();
-                }
-            }
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_hoverIndex != -1) { _hoverIndex = -1; Invalidate(); }
+        }
 
-            protected override void OnMouseMove(MouseEventArgs e)
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            Focus();
+            if (e.Button != MouseButtons.Left) return;
+
+            if (MaxScrollY > 0 && e.X >= Width - ScrollbarWidth - 4)
             {
-                base.OnMouseMove(e);
-                if (_draggingThumb && MaxScrollY > 0)
+                (int thumbY, int thumbH) = GetThumbMetrics();
+                if (e.Y >= thumbY && e.Y <= thumbY + thumbH)
                 {
-                    (_, int thumbH) = GetThumbMetrics();
-                    int trackRange = Math.Max(1, Height - thumbH);
-                    int dy = e.Y - _dragStartMouseY;
-                    _scrollY = Math.Clamp(_dragStartScrollY + (int)Math.Round((double)dy / trackRange * MaxScrollY), 0, MaxScrollY);
-                    Invalidate();
+                    _draggingThumb = true;
+                    _dragStartMouseY = e.Y;
+                    _dragStartScrollY = _scrollY;
+                    Capture = true;
                     return;
                 }
 
-                if (UpdateHoverFromPoint(e.Location))
-                    Invalidate();
+                double ratio = Math.Clamp((double)(e.Y - thumbH / 2) / Math.Max(1, Height - thumbH), 0.0, 1.0);
+                _scrollY = (int)Math.Round(ratio * MaxScrollY);
+                Invalidate();
+                return;
             }
 
-            protected override void OnMouseLeave(EventArgs e)
+            int idx = HitTestRow(e.Location);
+            if (idx < 0) return;
+
+            RowEntry row = _rows[idx];
+            if (row.IsHeader && row.Group is not null)
             {
-                base.OnMouseLeave(e);
-                if (_hoverIndex != -1)
+                if (!_forceExpandAll)
                 {
-                    _hoverIndex = -1;
-                    Invalidate();
+                    if (!_collapsedGroups.Add(row.Group.Key))
+                        _collapsedGroups.Remove(row.Group.Key);
+                    RebuildRows();
                 }
             }
-
-            protected override void OnMouseDown(MouseEventArgs e)
+            else if (row.Sensor is not null)
             {
-                base.OnMouseDown(e);
-                Focus();
-                if (e.Button != MouseButtons.Left) return;
+                ToggleSensor(row.Sensor);
+                Invalidate();
+            }
+        }
 
-                if (MaxScrollY > 0 && e.X >= Width - ScrollbarWidth - 4)
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (_draggingThumb) { _draggingThumb = false; Capture = false; }
+        }
+
+        private bool UpdateHoverFromPoint(Point pt)
+        {
+            int next = HitTestRow(pt);
+            if (next == _hoverIndex) return false;
+            _hoverIndex = next;
+            return true;
+        }
+
+        private int HitTestRow(Point pt)
+        {
+            if (pt.X < 0 || pt.Y < 0 || pt.Y >= Height) return -1;
+            if (MaxScrollY > 0 && pt.X >= Width - ScrollbarWidth - 4) return -1;
+            int targetY = pt.Y + _scrollY;
+            for (int i = 0; i < _rows.Count; i++)
+            {
+                RowEntry r = _rows[i];
+                if (targetY >= r.Y && targetY < r.Y + r.Height)
+                    return i;
+            }
+            return -1;
+        }
+
+        private (int Y, int Height) GetThumbMetrics()
+        {
+            int total = Math.Max(1, _totalHeight);
+            int thumbH = Math.Max((int)Math.Round(24 * ScaleFactor), (int)Math.Round((double)Height / total * Height));
+            int maxThumbY = Math.Max(1, Height - thumbH);
+            int thumbY = MaxScrollY > 0 ? (int)Math.Round((double)_scrollY / MaxScrollY * maxThumbY) : 0;
+            return (thumbY, thumbH);
+        }
+
+        private void ToggleSensor(DiscoveredSensorInfo s)
+        {
+            if (_selected.ContainsKey(s.Id))
+            {
+                _selected.Remove(s.Id);
+            }
+            else
+            {
+                _selected[s.Id] = new CustomSensorConfig
                 {
-                    (int thumbY, int thumbH) = GetThumbMetrics();
-                    if (e.Y >= thumbY && e.Y <= thumbY + thumbH)
-                    {
-                        _draggingThumb = true;
-                        _dragStartMouseY = e.Y;
-                        _dragStartScrollY = _scrollY;
-                        Capture = true;
-                        return;
-                    }
+                    Id = s.Id,
+                    Label = s.Label,
+                    HardwareName = s.HardwareName,
+                    HardwareType = s.HardwareType,
+                    SensorType = s.SensorType
+                };
+            }
+            _onChanged();
+        }
 
-                    double ratio = Math.Clamp((double)(e.Y - thumbH / 2) / Math.Max(1, Height - thumbH), 0.0, 1.0);
-                    _scrollY = (int)Math.Round(ratio * MaxScrollY);
-                    Invalidate();
-                    return;
-                }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(AppleTheme.BgSurface);
+            if (_rows.Count == 0 || Width <= 4 || Height <= 4) return;
 
-                int idx = HitTestRow(e.Location);
-                if (idx < 0) return;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
-                RowEntry row = _rows[idx];
+            float scale = ScaleFactor;
+            int sbSpace = MaxScrollY > 0 ? ScrollbarWidth + 4 : 0;
+            int contentW = Width - sbSpace;
+
+            using var hdrFont = AppleTheme.CreateFont(10.5f, FontStyle.Bold, scale);
+            using var hdrCountFont = AppleTheme.CreateFont(10f, FontStyle.Regular, scale);
+            using var titleFont = AppleTheme.CreateFont(12f, FontStyle.Bold, scale);
+            using var subFont = AppleTheme.CreateFont(10f, FontStyle.Regular, scale);
+            using var valFont = AppleTheme.CreateFont(11.5f, FontStyle.Bold, scale);
+            using var hdrBgBrush = new SolidBrush(AppleTheme.BgCard);
+            using var hdrHoverBrush = new SolidBrush(AppleTheme.BgCardHover);
+            using var divPen = new Pen(AppleTheme.DividerRow, 1f);
+            using var boxPen = new Pen(AppleTheme.BorderStrong, Math.Max(1f, 1.5f * scale));
+            using var accentBrush = new SolidBrush(AppleTheme.AccentBlue);
+            using var checkPen = new Pen(Color.White, Math.Max(1.5f, 2f * scale));
+
+            int padX = (int)Math.Round(10 * scale);
+            int boxSize = (int)Math.Round(16 * scale);
+            int valW = (int)Math.Round(82 * scale);
+            bool useF = _useFahrenheit();
+
+            for (int i = 0; i < _rows.Count; i++)
+            {
+                RowEntry row = _rows[i];
+                int y = row.Y - _scrollY;
+                if (y + row.Height < 0) continue;
+                if (y > Height) break;
+
+                var rowRect = new Rectangle(0, y, contentW, row.Height);
+
                 if (row.IsHeader && row.Group is not null)
                 {
-                    if (!_forceExpandAll)
-                    {
-                        if (!_collapsedGroups.Add(row.Group.Key))
-                            _collapsedGroups.Remove(row.Group.Key);
-                        RebuildRows();
-                    }
+                    g.FillRectangle(i == _hoverIndex ? hdrHoverBrush : hdrBgBrush, rowRect);
+                    g.DrawLine(divPen, 0, rowRect.Bottom - 1, contentW, rowRect.Bottom - 1);
+
+                    bool collapsed = !_forceExpandAll && _collapsedGroups.Contains(row.Group.Key);
+                    string chevron = collapsed ? "▸" : "▾";
+                    int selInGroup = 0;
+                    foreach (var gs in row.Group.Sensors)
+                        if (_selected.ContainsKey(gs.Id)) selInGroup++;
+
+                    string countText = selInGroup > 0
+                        ? $"{selInGroup}/{row.Group.Sensors.Count} selected"
+                        : row.Group.Sensors.Count == 1 ? "1 sensor" : $"{row.Group.Sensors.Count} sensors";
+
+                    int countW = (int)Math.Round(90 * scale);
+                    TextRenderer.DrawText(
+                        g,
+                        $"{chevron}  {row.Group.Title}",
+                        hdrFont,
+                        new Rectangle(padX, y, Math.Max(20, contentW - padX * 2 - countW), row.Height),
+                        AppleTheme.TextPrimary,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+                    TextRenderer.DrawText(
+                        g,
+                        countText,
+                        hdrCountFont,
+                        new Rectangle(contentW - countW - padX, y, countW, row.Height),
+                        selInGroup > 0 ? AppleTheme.AccentBlueText : AppleTheme.TextMuted,
+                        TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+                    continue;
                 }
-                else if (row.Sensor is not null)
+
+                if (row.Sensor is not { } s) continue;
+
+                bool isChecked = _selected.ContainsKey(s.Id);
+                bool isHovered = i == _hoverIndex;
+                Color bg = isChecked
+                    ? (isHovered ? Color.FromArgb(62, 0x0A, 0x84, 0xFF) : AppleTheme.AccentBlueTint)
+                    : (isHovered ? AppleTheme.HoverRow : AppleTheme.BgSurface);
+
+                if (bg != AppleTheme.BgSurface)
                 {
-                    ToggleSensor(row.Sensor);
-                    Invalidate();
+                    using var bgBrush = new SolidBrush(bg);
+                    g.FillRectangle(bgBrush, rowRect);
                 }
-            }
 
-            protected override void OnMouseUp(MouseEventArgs e)
-            {
-                base.OnMouseUp(e);
-                if (_draggingThumb)
+                g.DrawLine(divPen, padX, rowRect.Bottom - 1, contentW - padX, rowRect.Bottom - 1);
+
+                int boxX = padX + (int)Math.Round(4 * scale);
+                int boxY = y + (row.Height - boxSize) / 2;
+                var boxRect = new RectangleF(boxX, boxY, boxSize, boxSize);
+
+                using (var boxPath = AppleTheme.RoundedRect(boxRect, 5f * scale))
                 {
-                    _draggingThumb = false;
-                    Capture = false;
-                }
-            }
-
-            private bool UpdateHoverFromPoint(Point pt)
-            {
-                int next = HitTestRow(pt);
-                if (next == _hoverIndex) return false;
-                _hoverIndex = next;
-                return true;
-            }
-
-            private int HitTestRow(Point pt)
-            {
-                if (pt.X < 0 || pt.Y < 0 || pt.Y >= Height) return -1;
-                if (MaxScrollY > 0 && pt.X >= Width - ScrollbarWidth - 4) return -1;
-                int targetY = pt.Y + _scrollY;
-                for (int i = 0; i < _rows.Count; i++)
-                {
-                    RowEntry r = _rows[i];
-                    if (targetY >= r.Y && targetY < r.Y + r.Height)
-                        return i;
-                }
-                return -1;
-            }
-
-            private (int Y, int Height) GetThumbMetrics()
-            {
-                int total = Math.Max(1, _totalHeight);
-                int thumbH = Math.Max((int)Math.Round(28 * ScaleFactor), (int)Math.Round((double)Height / total * Height));
-                int maxThumbY = Math.Max(1, Height - thumbH);
-                int thumbY = MaxScrollY > 0 ? (int)Math.Round((double)_scrollY / MaxScrollY * maxThumbY) : 0;
-                return (thumbY, thumbH);
-            }
-
-            private void ToggleSensor(DiscoveredSensorInfo s)
-            {
-                if (_selected.ContainsKey(s.Id))
-                {
-                    _selected.Remove(s.Id);
-                }
-                else
-                {
-                    _selected[s.Id] = new CustomSensorConfig
-                    {
-                        Id = s.Id,
-                        Label = s.Label,
-                        HardwareName = s.HardwareName,
-                        HardwareType = s.HardwareType,
-                        SensorType = s.SensorType
-                    };
-                }
-                _onChanged();
-            }
-
-            protected override void OnPaint(PaintEventArgs e)
-            {
-                Graphics g = e.Graphics;
-                g.Clear(PickerBg);
-                if (_rows.Count == 0 || Width <= 4 || Height <= 4) return;
-
-                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-
-                float scale = ScaleFactor;
-                int sbSpace = MaxScrollY > 0 ? ScrollbarWidth + 4 : 0;
-                int contentW = Width - sbSpace;
-
-                using var hdrFont = new Font("Segoe UI", 11f * scale, FontStyle.Bold, GraphicsUnit.Pixel);
-                using var hdrCountFont = new Font("Segoe UI", 10f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
-                using var titleFont = new Font("Segoe UI", 12.5f * scale, FontStyle.Bold, GraphicsUnit.Pixel);
-                using var subFont = new Font("Segoe UI", 10.5f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
-                using var valFont = new Font("Segoe UI", 12.5f * scale, FontStyle.Bold, GraphicsUnit.Pixel);
-                using var titleBrush = new SolidBrush(TextPrimary);
-                using var subBrush = new SolidBrush(TextMuted);
-                using var hdrBgBrush = new SolidBrush(Color.FromArgb(22, 27, 37));
-                using var hdrHoverBrush = new SolidBrush(Color.FromArgb(30, 37, 50));
-                using var liveValBrush = new SolidBrush(Color.FromArgb(56, 189, 248));
-                using var divPen = new Pen(DividerCol, 1f);
-                using var boxPen = new Pen(BorderCol, Math.Max(1f, 1.5f * scale));
-                using var accentBrush = new SolidBrush(AccentBlue);
-                using var checkPen = new Pen(Color.White, Math.Max(1.5f, 2f * scale));
-                using var rightFmt = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
-                using var leftCenterFmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
-                using var trimFmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
-
-                int padX = (int)Math.Round(12 * scale);
-                int boxSize = (int)Math.Round(16 * scale);
-                int valW = (int)Math.Round(110 * scale);
-
-                for (int i = 0; i < _rows.Count; i++)
-                {
-                    RowEntry row = _rows[i];
-                    int y = row.Y - _scrollY;
-                    if (y + row.Height < 0) continue;
-                    if (y > Height) break;
-
-                    var rowRect = new Rectangle(0, y, contentW, row.Height);
-
-                    if (row.IsHeader && row.Group is not null)
-                    {
-                        g.FillRectangle(i == _hoverIndex ? hdrHoverBrush : hdrBgBrush, rowRect);
-                        g.DrawLine(divPen, 0, rowRect.Bottom - 1, contentW, rowRect.Bottom - 1);
-
-                        bool collapsed = !_forceExpandAll && _collapsedGroups.Contains(row.Group.Key);
-                        string chevron = collapsed ? "▸" : "▾";
-                        int selInGroup = 0;
-                        foreach (var gs in row.Group.Sensors)
-                            if (_selected.ContainsKey(gs.Id)) selInGroup++;
-
-                        string countText = selInGroup > 0
-                            ? $"{selInGroup}/{row.Group.Sensors.Count} selected"
-                            : row.Group.Sensors.Count == 1 ? "1 sensor" : $"{row.Group.Sensors.Count} sensors";
-
-                        g.DrawString($"{chevron}  {row.Group.Title}", hdrFont, titleBrush, new RectangleF(padX, y, contentW - padX * 2 - 95 * scale, row.Height), leftCenterFmt);
-                        g.DrawString(countText, hdrCountFont, selInGroup > 0 ? liveValBrush : subBrush, new RectangleF(contentW - 105 * scale, y, 95 * scale - padX + 10 * scale, row.Height), rightFmt);
-                        continue;
-                    }
-
-                    if (row.Sensor is not { } s) continue;
-
-                    bool isChecked = _selected.ContainsKey(s.Id);
-                    bool isHovered = i == _hoverIndex;
-                    Color bg = isChecked
-                        ? (isHovered ? Color.FromArgb(30, 48, 82) : RowSelectedBg)
-                        : (isHovered ? RowHoverBg : PickerBg);
-
-                    if (bg != PickerBg)
-                    {
-                        using var bgBrush = new SolidBrush(bg);
-                        g.FillRectangle(bgBrush, rowRect);
-                    }
-
-                    g.DrawLine(divPen, padX, rowRect.Bottom - 1, contentW - padX, rowRect.Bottom - 1);
-
-                    int boxX = padX + (int)Math.Round(6 * scale);
-                    int boxY = y + (row.Height - boxSize) / 2;
-                    var boxRect = new Rectangle(boxX, boxY, boxSize, boxSize);
-
                     if (isChecked)
                     {
-                        g.FillRectangle(accentBrush, boxRect);
+                        g.FillPath(accentBrush, boxPath);
                         g.DrawLines(checkPen, new Point[]
                         {
                             new(boxX + (int)Math.Round(3 * scale), boxY + (int)Math.Round(8 * scale)),
@@ -1007,27 +1107,47 @@ public sealed class SettingsForm : Form
                     }
                     else
                     {
-                        g.DrawRectangle(boxPen, boxRect);
+                        g.DrawPath(boxPen, boxPath);
                     }
-
-                    string valText = PowerCalculator.FormatSensorValue(s.Value, s.SensorType, _useFahrenheit);
-                    int textX = boxRect.Right + padX;
-                    int textW = Math.Max(40, contentW - textX - valW - padX);
-                    string subText = s.IsTrackedByDefault ? $"{s.SensorType} · Tracked in Power tab" : s.SensorType;
-
-                    g.DrawString(s.Label, titleFont, titleBrush, new RectangleF(textX, y + 6f * scale, textW, 20f * scale), trimFmt);
-                    g.DrawString(subText, subFont, s.IsTrackedByDefault ? liveValBrush : subBrush, new RectangleF(textX, y + 26f * scale, textW, 18f * scale), trimFmt);
-                    g.DrawString(valText, valFont, s.Value.HasValue ? liveValBrush : subBrush, new RectangleF(contentW - valW - padX, y, valW, row.Height), rightFmt);
                 }
 
-                if (MaxScrollY > 0)
-                {
-                    (int thumbY, int thumbH) = GetThumbMetrics();
-                    int thumbW = Math.Max(4, (int)Math.Round(6 * scale));
-                    int thumbX = Width - thumbW - (int)Math.Round(3 * scale);
-                    using var thumbBrush = new SolidBrush(_draggingThumb ? Color.FromArgb(100, 116, 139) : Color.FromArgb(62, 74, 96));
-                    g.FillRectangle(thumbBrush, thumbX, thumbY + 2, thumbW, Math.Max(12, thumbH - 4));
-                }
+                string valText = PowerCalculator.FormatSensorValue(s.Value, s.SensorType, useF);
+                int textX = (int)Math.Round(boxRect.Right) + padX;
+                int textW = Math.Max(40, contentW - textX - valW - padX);
+                string subText = s.IsTrackedByDefault ? $"{s.SensorType} · Tracked in Power tab" : s.SensorType;
+
+                TextRenderer.DrawText(
+                    g,
+                    s.Label,
+                    titleFont,
+                    new Rectangle(textX, y + (int)Math.Round(6 * scale), textW, (int)Math.Round(19 * scale)),
+                    AppleTheme.TextPrimary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+                TextRenderer.DrawText(
+                    g,
+                    subText,
+                    subFont,
+                    new Rectangle(textX, y + (int)Math.Round(25 * scale), textW, (int)Math.Round(17 * scale)),
+                    s.IsTrackedByDefault ? AppleTheme.AccentBlueText : AppleTheme.TextMuted,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+                TextRenderer.DrawText(
+                    g,
+                    valText,
+                    valFont,
+                    new Rectangle(contentW - valW - padX, y, valW, row.Height),
+                    s.Value.HasValue ? AppleTheme.AccentBlueText : AppleTheme.TextMuted,
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+            }
+
+            if (MaxScrollY > 0)
+            {
+                (int thumbY, int thumbH) = GetThumbMetrics();
+                float thumbW = Math.Max(4f, 6f * scale);
+                float thumbX = Width - thumbW - 3f * scale;
+                var thumbRect = new RectangleF(thumbX, thumbY + 2f, thumbW, Math.Max(12f, thumbH - 4f));
+                using var thumbPath = AppleTheme.RoundedRect(thumbRect, 3f * scale);
+                using var thumbBrush = new SolidBrush(_draggingThumb ? AppleTheme.TextTertiary : Color.FromArgb(90, 255, 255, 255));
+                g.FillPath(thumbBrush, thumbPath);
             }
         }
     }

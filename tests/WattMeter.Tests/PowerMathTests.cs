@@ -195,9 +195,9 @@ public sealed class PowerMathTests
     }
 
     [Fact]
-    public void AppVersion_Reflects01010()
+    public void AppVersion_Reflects0113()
     {
-        Assert.Equal("0.10.10", FlyoutForm.AppVersion);
+        Assert.Equal("0.11.3", FlyoutForm.AppVersion);
     }
 
     [Fact]
@@ -292,9 +292,9 @@ public sealed class PowerMathTests
         Assert.Equal(32, icon.Width);
         Assert.Equal(32, icon.Height);
 
-        Assert.Equal(("17", System.Drawing.Color.FromArgb(241, 245, 249)),
+        Assert.Equal(("17", AppleTheme.TextPrimary),
             TrayIconRenderer.FormatMetric(snap, settings, TrayMetric.SystemWatts, hideUnits: true));
-        Assert.Equal(("17W", System.Drawing.Color.FromArgb(241, 245, 249)),
+        Assert.Equal(("17W", AppleTheme.TextPrimary),
             TrayIconRenderer.FormatMetric(snap, settings, TrayMetric.SystemWatts, hideUnits: false));
     }
 
@@ -400,5 +400,54 @@ public sealed class PowerMathTests
         // Scales proportionally on 150% DPI
         float hidpiShortW = FlyoutForm.ComputeSparklineWidth(368f * 1.5f, 120f * 1.5f, 1.5f);
         Assert.Equal(shortStatW * 1.5f, hidpiShortW, precision: 2);
+    }
+
+    [Fact]
+    public void AppleTheme_EasingCurvesAndTokensMatchSpec()
+    {
+        Assert.Equal(0.0, AppleTheme.EaseOutCubic(0.0), precision: 5);
+        Assert.Equal(1.0, AppleTheme.EaseOutCubic(1.0), precision: 5);
+        Assert.True(AppleTheme.EaseOutCubic(0.5) > 0.5);
+
+        Assert.Equal(0.0, AppleTheme.EaseOutBack(0.0, 0.55), precision: 5);
+        Assert.Equal(1.0, AppleTheme.EaseOutBack(1.0, 0.55), precision: 5);
+        Assert.True(AppleTheme.EaseOutBack(0.7, 0.55) > 1.0);
+
+        using var empty = AppleTheme.RoundedRect(System.Drawing.RectangleF.Empty, 12f);
+        using var tiny = AppleTheme.RoundedRect(new System.Drawing.RectangleF(0, 0, 4, 4), 20f);
+        Assert.Equal(0, empty.PointCount);
+        Assert.True(tiny.PointCount > 0);
+
+        Assert.Equal(System.Drawing.Color.FromArgb(0x14, 0x14, 0x16), AppleTheme.BgWindow);
+        Assert.Equal(System.Drawing.Color.FromArgb(0x22, 0x22, 0x26), AppleTheme.BgCard);
+        Assert.Equal(System.Drawing.Color.FromArgb(0x0A, 0x84, 0xFF), AppleTheme.AccentBlue);
+        Assert.Equal(System.Drawing.Color.FromArgb(0x30, 0xD1, 0x58), AppleTheme.AccentGreen);
+    }
+
+    [Fact]
+    public void AppleStepper_ClampsAndStepsValue()
+    {
+        using var stepper = new AppleStepper { Minimum = 50, Maximum = 100, Step = 5, Value = 88 };
+        Assert.Equal(88, stepper.Value);
+
+        stepper.Value = 120;
+        Assert.Equal(100, stepper.Value);
+
+        stepper.Value = 10;
+        Assert.Equal(50, stepper.Value);
+    }
+
+    [Fact]
+    public void FlyoutForm_RendersAllThreeTabsWithoutGdiErrors()
+    {
+        using var form = new FlyoutForm(new AppSettings(), () => { }, () => { }, () => false);
+        _ = form.Handle;
+        for (int tab = 0; tab <= 2; tab++)
+        {
+            form.SwitchTab(tab);
+            using var bmp = new System.Drawing.Bitmap(form.Width, form.Height);
+            form.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, form.Width, form.Height));
+            Assert.Equal(form.Width, bmp.Width);
+        }
     }
 }

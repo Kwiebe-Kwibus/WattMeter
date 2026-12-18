@@ -145,7 +145,7 @@ public sealed class TrayIconRenderer : IDisposable
         float pad = transparentBg ? Math.Max(0.5f, size * 0.03f) : Math.Max(1.5f, size * 0.09f);
         if (!transparentBg)
         {
-            using var bgBrush = new SolidBrush(Color.FromArgb(242, 20, 23, 31));
+            using var bgBrush = new SolidBrush(Color.FromArgb(245, AppleTheme.BgSurface));
             using var borderPen = new Pen(borderColor, Math.Max(1f, size / 24f));
             using var path = CreateRoundedRect(new RectangleF(0.5f, 0.5f, size - 1f, size - 1f), size * 0.16f);
             g.FillPath(bgBrush, path);
@@ -245,18 +245,18 @@ public sealed class TrayIconRenderer : IDisposable
     {
         return metric switch
         {
-            TrayMetric.SystemWatts => FormatWatts(snap.TotalSystemPowerW ?? snap.BatteryPowerW ?? snap.CpuPowerW, Color.FromArgb(241, 245, 249), hideUnits),
+            TrayMetric.SystemWatts => FormatWatts(snap.TotalSystemPowerW ?? snap.BatteryPowerW ?? snap.CpuPowerW, AppleTheme.TextPrimary, hideUnits),
             TrayMetric.BatteryWatts => FormatBatteryWatts(snap.BatteryPowerW, hideUnits),
-            TrayMetric.WallWatts => FormatWatts(snap.WallPowerW, snap.WallPowerIsEstimated ? Color.FromArgb(250, 204, 21) : Color.FromArgb(241, 245, 249), hideUnits),
-            TrayMetric.CpuWatts => FormatWatts(snap.CpuPowerW, Color.FromArgb(56, 189, 248), hideUnits),
-            TrayMetric.GpuWatts => FormatWatts(snap.DgpuPowerW ?? snap.IgpuPowerW, Color.FromArgb(192, 132, 252), hideUnits),
-            TrayMetric.IgpuWatts => FormatWatts(snap.IgpuPowerW, Color.FromArgb(167, 139, 250), hideUnits),
-            TrayMetric.DgpuWatts => FormatWatts(snap.DgpuPowerW, Color.FromArgb(244, 114, 182), hideUnits),
+            TrayMetric.WallWatts => FormatWatts(snap.WallPowerW, snap.WallPowerIsEstimated ? AppleTheme.AccentAmber : AppleTheme.TextPrimary, hideUnits),
+            TrayMetric.CpuWatts => FormatWatts(snap.CpuPowerW, AppleTheme.AccentBlueText, hideUnits),
+            TrayMetric.GpuWatts => FormatWatts(snap.DgpuPowerW ?? snap.IgpuPowerW, AppleTheme.AccentPurple, hideUnits),
+            TrayMetric.IgpuWatts => FormatWatts(snap.IgpuPowerW, AppleTheme.TextMuted, hideUnits),
+            TrayMetric.DgpuWatts => FormatWatts(snap.DgpuPowerW, AppleTheme.AccentPurple, hideUnits),
             TrayMetric.CpuTemp => FormatTemp(snap.CpuTempC, settings.UseFahrenheit, snap, hideUnits),
             TrayMetric.GpuTemp => FormatTemp(snap.DgpuTempC ?? snap.IgpuTempC, settings.UseFahrenheit, snap, hideUnits),
             TrayMetric.BatteryPercent => snap.HasBattery && snap.BatteryChargePercent.HasValue
-                ? (hideUnits ? $"{snap.BatteryChargePercent.Value:F0}" : $"{snap.BatteryChargePercent.Value:F0}%", Color.FromArgb(148, 163, 184))
-                : ("--", Color.FromArgb(148, 163, 184)),
+                ? (hideUnits ? $"{snap.BatteryChargePercent.Value:F0}" : $"{snap.BatteryChargePercent.Value:F0}%", AppleTheme.TextMuted)
+                : ("--", AppleTheme.TextTertiary),
             TrayMetric.Custom => FormatCustomMetric(snap, settings, customSensorId, hideUnits),
             _ => ("", Color.Transparent)
         };
@@ -290,12 +290,12 @@ public sealed class TrayIconRenderer : IDisposable
         string text = PowerCalculator.FormatSensorValue(reading.Value, reading.SensorType, settings.UseFahrenheit, compact: true, hideUnits);
         Color color = reading.SensorType switch
         {
-            "Power" => Color.FromArgb(56, 189, 248),
-            "Load" or "Level" or "Control" => Color.FromArgb(96, 165, 250),
-            "Fan" => Color.FromArgb(45, 212, 191),
-            "Clock" => Color.FromArgb(192, 132, 252),
-            "Throughput" => Color.FromArgb(250, 204, 21),
-            _ => Color.FromArgb(241, 245, 249)
+            "Power" => AppleTheme.AccentBlueText,
+            "Load" or "Level" or "Control" => AppleTheme.AccentBlue,
+            "Fan" => AppleTheme.AccentGreen,
+            "Clock" => AppleTheme.AccentPurple,
+            "Throughput" => AppleTheme.AccentAmber,
+            _ => AppleTheme.TextPrimary
         };
         return (text, color);
     }
@@ -303,15 +303,15 @@ public sealed class TrayIconRenderer : IDisposable
     private static (string Text, Color Color) FormatWatts(double? watts, Color color, bool hideUnits) =>
         watts.HasValue
             ? (hideUnits ? $"{Math.Round(Math.Abs(watts.Value)):F0}" : $"{Math.Round(Math.Abs(watts.Value)):F0}W", color)
-            : ("--", Color.FromArgb(160, 170, 185));
+            : ("--", AppleTheme.TextTertiary);
 
     private static (string Text, Color Color) FormatBatteryWatts(double? watts, bool hideUnits)
     {
-        if (!watts.HasValue) return ("--", Color.FromArgb(160, 170, 185));
+        if (!watts.HasValue) return ("--", AppleTheme.TextTertiary);
         string unit = hideUnits ? "" : "W";
-        if (watts.Value > 0.4) return ($"+{Math.Round(watts.Value):F0}{unit}", Color.FromArgb(74, 222, 128));
-        if (watts.Value < -0.4) return ($"-{Math.Round(Math.Abs(watts.Value)):F0}{unit}", Color.FromArgb(96, 165, 250));
-        return ($"0{unit}", Color.FromArgb(203, 213, 225));
+        if (watts.Value > 0.4) return ($"+{Math.Round(watts.Value):F0}{unit}", AppleTheme.AccentGreen);
+        if (watts.Value < -0.4) return ($"-{Math.Round(Math.Abs(watts.Value)):F0}{unit}", AppleTheme.AccentBlueText);
+        return ($"0{unit}", AppleTheme.TextSecondary);
     }
 
     private static (string Text, Color Color) FormatTemp(double? tempC, bool useFahrenheit, TelemetrySnapshot snap, bool hideUnits)
@@ -319,16 +319,16 @@ public sealed class TrayIconRenderer : IDisposable
         if (!tempC.HasValue)
         {
             if (snap.HasBattery && snap.BatteryChargePercent.HasValue)
-                return (hideUnits ? $"{snap.BatteryChargePercent.Value:F0}" : $"{snap.BatteryChargePercent.Value:F0}%", Color.FromArgb(148, 163, 184));
-            return ("--", Color.FromArgb(148, 163, 184));
+                return (hideUnits ? $"{snap.BatteryChargePercent.Value:F0}" : $"{snap.BatteryChargePercent.Value:F0}%", AppleTheme.TextMuted);
+            return ("--", AppleTheme.TextTertiary);
         }
 
         double display = useFahrenheit ? tempC.Value * 9.0 / 5.0 + 32.0 : tempC.Value;
         Color color = tempC.Value switch
         {
-            >= 85 => Color.FromArgb(248, 113, 113),
-            >= 68 => Color.FromArgb(251, 191, 36),
-            _ => Color.FromArgb(74, 222, 128)
+            >= 85 => AppleTheme.AccentRed,
+            >= 68 => AppleTheme.AccentAmber,
+            _ => AppleTheme.AccentGreen
         };
         return (hideUnits ? $"{Math.Round(display):F0}" : $"{Math.Round(display):F0}°", color);
     }
@@ -349,17 +349,17 @@ public sealed class TrayIconRenderer : IDisposable
 
     private static Color DarkenForLightTaskbar(Color c)
     {
-        if (c == Color.FromArgb(241, 245, 249) || c == Color.FromArgb(203, 213, 225))
-            return Color.FromArgb(15, 23, 42);
+        if (c == AppleTheme.TextPrimary || c == AppleTheme.TextSecondary)
+            return Color.FromArgb(20, 20, 22);
         return Color.FromArgb(c.A, (int)(c.R * 0.65), (int)(c.G * 0.65), (int)(c.B * 0.65));
     }
 
     private static Color GetAccentBorder(TelemetrySnapshot snap)
     {
-        if (snap.CpuTempC is >= 85) return Color.FromArgb(220, 248, 113, 113);
-        if (snap.IsCharging == true) return Color.FromArgb(200, 74, 222, 128);
-        if (snap.PowerOnline == false) return Color.FromArgb(200, 96, 165, 250);
-        return Color.FromArgb(180, 71, 85, 105);
+        if (snap.CpuTempC is >= 85) return Color.FromArgb(220, AppleTheme.AccentRed);
+        if (snap.IsCharging == true) return Color.FromArgb(200, AppleTheme.AccentGreen);
+        if (snap.PowerOnline == false) return Color.FromArgb(200, AppleTheme.AccentBlue);
+        return AppleTheme.BorderStrong;
     }
 
     private static GraphicsPath CreateRoundedRect(RectangleF rect, float radius)

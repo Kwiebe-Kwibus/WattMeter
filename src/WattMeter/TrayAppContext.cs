@@ -47,7 +47,6 @@ public sealed class TrayAppContext : ApplicationContext
     private ToolStripMenuItem _pollMenu = null!;
     private ToolStripMenuItem _cItem = null!;
     private ToolStripMenuItem _fItem = null!;
-    private SettingsForm? _settingsForm;
     private string? _lastTooltip;
 
     public TrayAppContext(bool isElevated)
@@ -61,7 +60,10 @@ public sealed class TrayAppContext : ApplicationContext
             _settings,
             ResetMinMax,
             OpenSettingsDialog,
-            () => RestartAsAdmin());
+            () => RestartAsAdmin(),
+            isElevated,
+            () => _monitor.DiscoverAllSensors(_settings),
+            OnSettingsChanged);
 
         // Ensure window handle exists before background listeners call BeginInvoke.
         _ = _flyout.Handle;
@@ -221,13 +223,7 @@ public sealed class TrayAppContext : ApplicationContext
 
     private ContextMenuStrip BuildContextMenu()
     {
-        var menu = new ContextMenuStrip
-        {
-            Renderer = new ToolStripProfessionalRenderer(new DarkMenuColorTable()),
-            ForeColor = Color.FromArgb(241, 245, 249),
-            BackColor = Color.FromArgb(23, 28, 38),
-            ShowImageMargin = true
-        };
+        var menu = AppleTheme.CreateDarkMenu();
 
         var openItem = new ToolStripMenuItem($"Open WattMeter v{FlyoutForm.AppVersion}") { Font = new Font(menu.Font, FontStyle.Bold) };
         openItem.Click += (_, _) => _flyout.ShowNearTaskbar();
@@ -367,29 +363,14 @@ public sealed class TrayAppContext : ApplicationContext
         _autostartItem.Checked = StartupManager.IsSilentAutostartEnabled();
     }
 
-    private void OpenSettingsDialog()
-    {
-        if (_settingsForm is { IsDisposed: false })
-        {
-            _settingsForm.Show();
-            _settingsForm.Activate();
-            return;
-        }
+    private void OpenSettingsDialog() => _flyout.ShowSettingsNearTaskbar();
 
-        _settingsForm = new SettingsForm(
-            _settings,
-            _isElevated,
-            () => _monitor.DiscoverAllSensors(_settings),
-            () =>
-            {
-                _timer.Interval = _settings.PollIntervalMs;
-                _monitor.SyncActiveCustomSensors(_settings);
-                _flyout.RefreshAutostartStatus();
-                SampleAndRefresh();
-            },
-            RestartAsAdmin);
-        _settingsForm.Show();
-        _settingsForm.Activate();
+    private void OnSettingsChanged()
+    {
+        _timer.Interval = _settings.PollIntervalMs;
+        _monitor.SyncActiveCustomSensors(_settings);
+        _flyout.RefreshAutostartStatus();
+        SampleAndRefresh();
     }
 
     private void ResetMinMax()
@@ -427,34 +408,10 @@ public sealed class TrayAppContext : ApplicationContext
         _notifyIcon.Visible = false;
         _notifyIcon.Dispose();
         _iconRenderer.Dispose();
-        _settingsForm?.Dispose();
         _flyout.Dispose();
         _monitor.Dispose();
         _showSignal.Dispose();
         _signalCts.Dispose();
         base.ExitThreadCore();
-    }
-
-    private sealed class DarkMenuColorTable : ProfessionalColorTable
-    {
-        private static readonly Color MenuBg = Color.FromArgb(23, 28, 38);
-        private static readonly Color MenuBorderColor = Color.FromArgb(48, 56, 74);
-        private static readonly Color HoverBg = Color.FromArgb(40, 49, 68);
-
-        public override Color MenuBorder => MenuBorderColor;
-        public override Color MenuItemBorder => HoverBg;
-        public override Color MenuItemSelected => HoverBg;
-        public override Color MenuItemSelectedGradientBegin => HoverBg;
-        public override Color MenuItemSelectedGradientEnd => HoverBg;
-        public override Color MenuStripGradientBegin => MenuBg;
-        public override Color MenuStripGradientEnd => MenuBg;
-        public override Color ToolStripDropDownBackground => MenuBg;
-        public override Color ImageMarginGradientBegin => MenuBg;
-        public override Color ImageMarginGradientMiddle => MenuBg;
-        public override Color ImageMarginGradientEnd => MenuBg;
-        public override Color SeparatorDark => MenuBorderColor;
-        public override Color SeparatorLight => MenuBg;
-        public override Color CheckBackground => Color.FromArgb(37, 99, 235);
-        public override Color CheckSelectedBackground => Color.FromArgb(59, 130, 246);
     }
 }
