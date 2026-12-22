@@ -16,7 +16,8 @@ public sealed record DiscoveredSensorInfo(
     string HardwareType,
     string SensorType,
     double? Value,
-    bool IsTrackedByDefault = false);
+    bool IsTrackedByDefault = false,
+    bool IsEstimated = false);
 
 public sealed class SensorMonitor : IDisposable
 {
@@ -246,8 +247,11 @@ public sealed class SensorMonitor : IDisposable
                 dest.Add(new("wattmeter/battery/voltage", "Battery Voltage", batHw, "Battery", "Voltage", s.BatteryVoltageV, IsTrackedByDefault: true));
         }
 
-        dest.Add(new("wattmeter/system/power", "Total System Power", "System Power", "System", "Power", s.TotalSystemPowerW, IsTrackedByDefault: true));
-        dest.Add(new("wattmeter/wall/power", "Wall Power", "System Power", "System", "Power", s.WallPowerW, IsTrackedByDefault: true));
+        bool systemEstimated = s.PowerOnline == false
+            ? s.BatteryPowerW is not < 0
+            : !s.HardwareWallPowerW.HasValue;
+        dest.Add(new("wattmeter/system/power", "Total System Power", "System Power", "System", "Power", s.TotalSystemPowerW, IsTrackedByDefault: true, IsEstimated: systemEstimated));
+        dest.Add(new("wattmeter/wall/power", "Wall Power", "System Power", "System", "Power", s.WallPowerW, IsTrackedByDefault: true, IsEstimated: s.WallPowerIsEstimated));
     }
 
     private static void CollectSensors(IHardware hw, string hwName, string hwType, List<DiscoveredSensorInfo> dest)

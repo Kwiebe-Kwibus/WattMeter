@@ -1112,9 +1112,19 @@ public sealed class SensorPickerPanel : Control
                 }
 
                 string valText = PowerCalculator.FormatSensorValue(s.Value, s.SensorType, useF);
+                if (s.IsEstimated && s.Value.HasValue)
+                    valText = "~" + valText;
                 int textX = (int)Math.Round(boxRect.Right) + padX;
                 int textW = Math.Max(40, contentW - textX - valW - padX);
-                string subText = s.IsTrackedByDefault ? $"{s.SensorType} · Tracked in Power tab" : s.SensorType;
+                string subText = s.IsEstimated
+                    ? $"{s.SensorType} · Estimation (no sensor detected)"
+                    : (s.IsTrackedByDefault ? $"{s.SensorType} · Tracked in Power tab" : s.SensorType);
+                Color subCol = s.IsEstimated
+                    ? AppleTheme.AccentAmberText
+                    : (s.IsTrackedByDefault ? AppleTheme.AccentBlueText : AppleTheme.TextMuted);
+                Color valCol = !s.Value.HasValue
+                    ? AppleTheme.TextMuted
+                    : (s.IsEstimated ? AppleTheme.AccentAmberText : AppleTheme.AccentBlueText);
 
                 TextRenderer.DrawText(
                     g,
@@ -1128,14 +1138,14 @@ public sealed class SensorPickerPanel : Control
                     subText,
                     subFont,
                     new Rectangle(textX, y + (int)Math.Round(25 * scale), textW, (int)Math.Round(17 * scale)),
-                    s.IsTrackedByDefault ? AppleTheme.AccentBlueText : AppleTheme.TextMuted,
+                    subCol,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
                 TextRenderer.DrawText(
                     g,
                     valText,
                     valFont,
                     new Rectangle(contentW - valW - padX, y, valW, row.Height),
-                    s.Value.HasValue ? AppleTheme.AccentBlueText : AppleTheme.TextMuted,
+                    valCol,
                     TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
             }
 
