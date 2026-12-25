@@ -546,7 +546,7 @@ public sealed class SettingsPanel : Control
     {
         if (pendingBounds.Count == 0) return;
 
-        if (IsHandleCreated && pendingBounds.All(p => p.Ctrl.IsHandleCreated))
+        if (Application.MessageLoop && IsHandleCreated && pendingBounds.All(p => p.Ctrl.IsHandleCreated))
         {
             IntPtr hdwp = BeginDeferWindowPos(pendingBounds.Count);
             if (hdwp != IntPtr.Zero)

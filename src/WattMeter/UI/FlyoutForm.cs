@@ -49,6 +49,7 @@ public sealed class FlyoutForm : Form
     private bool _inSensorPicker;
     private int _pickerReturnTab = 2;
     private int _suppressDeactivateCount;
+    private bool _isDisposing;
     private int _sensorsScrollOffset;
     private bool _pendingRepaintAfterAnim;
     private RectangleF _badgeRect;
@@ -73,7 +74,8 @@ public sealed class FlyoutForm : Form
         get
         {
             CreateParams cp = base.CreateParams;
-            cp.ClassStyle |= 0x00020000; // CS_DROPSHADOW
+            if (Application.MessageLoop)
+                cp.ClassStyle |= 0x00020000; // CS_DROPSHADOW
             return cp;
         }
     }
@@ -175,7 +177,7 @@ public sealed class FlyoutForm : Form
         };
         Deactivate += (_, _) =>
         {
-            if (_suppressDeactivateCount > 0) return;
+            if (!Visible || _isDisposing || Disposing || IsDisposed || _suppressDeactivateCount > 0) return;
             _lastDeactivatedUtc = DateTime.UtcNow;
             HideFlyout();
         };
@@ -236,8 +238,18 @@ public sealed class FlyoutForm : Form
     private void HideFlyout()
     {
         StopOpenAnimation();
-        Opacity = TargetOpacity;
+        if (_isDisposing || Disposing || IsDisposed) return;
         Hide();
+    }
+
+    private void TrySetOpacity(double value)
+    {
+        if (_isDisposing || Disposing || IsDisposed) return;
+        try
+        {
+            Opacity = value;
+        }
+        catch (System.ComponentModel.Win32Exception) { }
     }
 
     public void SwitchTab(int tab)
@@ -461,6 +473,9 @@ public sealed class FlyoutForm : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
+        if (!Application.MessageLoop)
+            return;
+
         try
         {
             int dark = 1; // DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -551,7 +566,7 @@ public sealed class FlyoutForm : Form
             StopOpenAnimation();
             _openAnimTargetTop = Top;
             _openAnimOffsetPx = Math.Max(4, (int)Math.Round(8 * targetScale));
-            Opacity = 0.0;
+            TrySetOpacity(0.0);
             Top = _openAnimTargetTop + _openAnimOffsetPx;
             Show();
             ApplyScaledSize();
@@ -563,7 +578,7 @@ public sealed class FlyoutForm : Form
         }
         else
         {
-            Opacity = TargetOpacity;
+            TrySetOpacity(TargetOpacity);
             if (!Visible) Show();
             ApplyScaledSize();
             PositionNearTaskbar();
@@ -595,18 +610,24 @@ public sealed class FlyoutForm : Form
 
     private bool OnOpenAnimFrame()
     {
+        if (_isDisposing || Disposing || IsDisposed || !Visible)
+        {
+            _openAnimHandle = null;
+            return false;
+        }
+
         double elapsedMs = (double)(System.Diagnostics.Stopwatch.GetTimestamp() - _openAnimStartTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
         double t = elapsedMs / 130.0;
         if (t >= 1.0)
         {
-            Opacity = TargetOpacity;
+            TrySetOpacity(TargetOpacity);
             Top = _openAnimTargetTop;
             _openAnimHandle = null;
             return false;
         }
 
         double eased = AppleTheme.EaseOutCubic(t);
-        Opacity = TargetOpacity * eased;
+        TrySetOpacity(TargetOpacity * eased);
         Top = _openAnimTargetTop + (int)Math.Round(_openAnimOffsetPx * (1.0 - eased));
         return true;
     }
@@ -991,6 +1012,7 @@ public sealed class FlyoutForm : Form
 
     protected override void Dispose(bool disposing)
     {
+        _isDisposing = true;
         if (disposing)
         {
             AppleTheme.AllAnimationsCompleted -= OnAllAnimationsCompleted;

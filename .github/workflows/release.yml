@@ -23,7 +23,7 @@ jobs:
       - name: Restore and Test
         run: |
           dotnet restore tests/WattMeter.Tests/WattMeter.Tests.csproj
-          dotnet test tests/WattMeter.Tests/WattMeter.Tests.csproj --configuration Release --no-restore --blame-hang-timeout 30s
+          dotnet test tests/WattMeter.Tests/WattMeter.Tests.csproj --configuration Release --no-restore --blame-hang-timeout 30s --logger "console;verbosity=normal"
 
       - name: Publish Standalone and Slim Executables
         run: |
