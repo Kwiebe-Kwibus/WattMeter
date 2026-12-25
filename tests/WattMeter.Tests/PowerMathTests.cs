@@ -195,9 +195,9 @@ public sealed class PowerMathTests
     }
 
     [Fact]
-    public void AppVersion_Reflects0120()
+    public void AppVersion_Reflects0130()
     {
-        Assert.Equal("0.12.0", FlyoutForm.AppVersion);
+        Assert.Equal("0.13.0", FlyoutForm.AppVersion);
     }
 
     [Fact]
@@ -594,5 +594,154 @@ public sealed class PowerMathTests
         public void ResetMin() { }
         public void Accept(LibreHardwareMonitor.Hardware.IVisitor visitor) { }
         public void Traverse(LibreHardwareMonitor.Hardware.IVisitor visitor) { }
+    }
+
+    [Fact]
+    public void SparklineScrub_FindNearestSparkPoint_ReturnsExactPointAndAge()
+    {
+        var t0 = new DateTime(2026, 12, 25, 12, 0, 0, DateTimeKind.Utc);
+        var pts = new List<(DateTime Time, double Value)>
+        {
+            (t0, 10.0),
+            (t0.AddSeconds(30), 25.0),
+            (t0.AddSeconds(60), 40.0)
+        };
+
+        var start = TelemetryCardRenderer.FindNearestSparkPoint(pts, 0f);
+        var mid = TelemetryCardRenderer.FindNearestSparkPoint(pts, 0.5f);
+        var end = TelemetryCardRenderer.FindNearestSparkPoint(pts, 1f);
+
+        Assert.NotNull(start);
+        Assert.Equal(10.0, start!.Value.Value);
+        Assert.Equal(60.0, start.Value.AgeSeconds, precision: 2);
+
+        Assert.NotNull(mid);
+        Assert.Equal(25.0, mid!.Value.Value);
+        Assert.Equal(30.0, mid.Value.AgeSeconds, precision: 2);
+
+        Assert.NotNull(end);
+        Assert.Equal(40.0, end!.Value.Value);
+        Assert.Equal(0.0, end.Value.AgeSeconds, precision: 2);
+    }
+
+    [Fact]
+    public void TrayIconRenderer_CondensedFontAndMicroBar_RendersAcrossSizesWithoutErrors()
+    {
+        using var renderer = new TrayIconRenderer();
+        var settings = new AppSettings
+        {
+            TransparentTrayIcon = true,
+            CondensedTrayFont = true,
+            ShowTrayMicroBar = true
+        };
+        settings.SetTrayMetrics(TrayMetric.SystemWatts, TrayMetric.None);
+
+        var snap = new TelemetrySnapshot
+        {
+            TotalSystemPowerW = 145.0,
+            CpuTempC = 76.0,
+            HasBattery = true,
+            BatteryChargePercent = 82
+        };
+
+        Assert.True(renderer.TryCreateRenderKey(snap, settings, out var key));
+        byte[] icoBytes = TrayIconRenderer.BuildMultiSizeIconBytes(key);
+        Assert.True(icoBytes.Length > 100);
+        using var icon = renderer.CommitIconBytes(key, icoBytes, out var prev);
+        Assert.Null(prev);
+        Assert.Equal(32, icon.Width);
+        Assert.False(renderer.TryCreateRenderKey(snap, settings, out _));
+
+        using var preview = TrayIconRenderer.RenderPreviewBitmap(snap, settings, 40, lightTaskbar: false);
+        Assert.Equal(40, preview.Width);
+    }
+
+    [Fact]
+    public void Settings_DeferredSaveAndNewTrayFlags_PersistAndFlushCleanly()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"WattMeter-DeferredTest-{Guid.NewGuid():N}");
+        string path = Path.Combine(tempDir, "settings.json");
+        try
+        {
+            var s = new AppSettings
+            {
+                CondensedTrayFont = true,
+                ShowTrayMicroBar = true
+            };
+            s.SaveDeferredTo(path);
+            AppSettings.FlushPendingSaves();
+
+            Assert.True(File.Exists(path));
+            Assert.Empty(Directory.GetFiles(tempDir, "*.tmp.*"));
+
+            var loaded = AppSettings.LoadFrom(path);
+            Assert.True(loaded.CondensedTrayFont);
+            Assert.True(loaded.ShowTrayMicroBar);
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void AppleTheme_EaseOutCubicAndFlyoutHeroRender_SucceedsWithoutGdiErrors()
+    {
+        Assert.Equal(0.0, AppleTheme.EaseOutCubic(0.0), precision: 5);
+        Assert.Equal(1.0, AppleTheme.EaseOutCubic(1.0), precision: 5);
+        Assert.True(AppleTheme.EaseOutCubic(0.5) > 0.5);
+
+        var settings = new AppSettings();
+        settings.SetPinnedSensors([new CustomSensorConfig { Id = "/ram/0/load/0", Label = "RAM Load", HardwareName = "Memory", SensorType = "Load" }]);
+
+        using var form = new FlyoutForm(settings, () => { }, () => false);
+        _ = form.Handle;
+
+        var t0 = DateTime.UtcNow;
+        var histories = new Dictionary<string, MetricHistory>
+        {
+            ["cpuW"] = new(),
+            ["cpuC"] = new(),
+            ["igpuW"] = new(),
+            ["igpuC"] = new(),
+            ["dgpuW"] = new(),
+            ["dgpuC"] = new(),
+            ["battW"] = new(),
+            ["wallW"] = new(),
+            ["sysW"] = new(),
+            ["custom:/ram/0/load/0"] = new()
+        };
+        histories["wallW"].Add(t0.AddSeconds(-20), 28.0);
+        histories["wallW"].Add(t0, 34.5);
+        histories["cpuW"].Add(t0.AddSeconds(-20), 16.0);
+        histories["cpuW"].Add(t0, 19.2);
+        histories["custom:/ram/0/load/0"].Add(t0, 52.0);
+
+        var snap = new TelemetrySnapshot
+        {
+            Timestamp = t0,
+            IsElevated = true,
+            LibreHardwareActive = true,
+            CpuName = "Test CPU",
+            CpuPowerW = 19.2,
+            CpuTempC = 68.0,
+            HasBattery = true,
+            BatteryChargePercent = 90,
+            BatteryPowerW = 5.0,
+            PowerOnline = true,
+            WallPowerW = 34.5,
+            WallPowerIsEstimated = true,
+            TotalSystemPowerW = 27.2,
+            CustomSensors = [new CustomSensorReading("/ram/0/load/0", "RAM Load", "Memory", "Load", 52.0)]
+        };
+
+        form.UpdateData(snap, settings, histories);
+        for (int tab = 0; tab <= 2; tab++)
+        {
+            form.SwitchTab(tab);
+            using var bmp = new System.Drawing.Bitmap(form.Width, form.Height);
+            form.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, form.Width, form.Height));
+            Assert.Equal(form.Width, bmp.Width);
+        }
     }
 }

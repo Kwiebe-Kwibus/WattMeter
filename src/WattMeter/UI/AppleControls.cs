@@ -83,8 +83,7 @@ internal sealed class OverlayScrollbar
         float thumbX = width - thumbW - rightInsetPx * scale;
         var thumbRect = new RectangleF(thumbX, thumbY + 2f, thumbW, Math.Max(12f, thumbH - 4f));
         using var thumbPath = AppleTheme.RoundedRect(thumbRect, 3f * scale);
-        using var thumbBrush = new SolidBrush(IsDragging ? AppleTheme.TextTertiary : Color.FromArgb(90, 255, 255, 255));
-        g.FillPath(thumbBrush, thumbPath);
+        g.FillPath(AppleTheme.GetBrush(IsDragging ? AppleTheme.TextTertiary : Color.FromArgb(90, 255, 255, 255)), thumbPath);
     }
 
     private (int Y, int Height) GetThumbMetrics(int viewportHeight, float scale)
@@ -193,21 +192,16 @@ public sealed class AppleButton : Control, IButtonControl
         var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
         float radius = 8f * s;
         using var path = AppleTheme.RoundedRect(rect, radius);
-        using var bgBrush = new SolidBrush(bg);
-        g.FillPath(bgBrush, path);
+        g.FillPath(AppleTheme.GetBrush(bg), path);
 
         if (border.A > 0)
-        {
-            using var pen = new Pen(border, 1f);
-            g.DrawPath(pen, path);
-        }
+            g.DrawPath(AppleTheme.GetPen(border, 1f), path);
 
         if (Focused && _focusFromKeyboard)
         {
             var focusRect = new RectangleF(1f, 1f, Width - 2.5f, Height - 2.5f);
             using var focusPath = AppleTheme.RoundedRect(focusRect, radius);
-            using var focusPen = new Pen(AppleTheme.AccentBlue, 1.5f);
-            g.DrawPath(focusPen, focusPath);
+            g.DrawPath(AppleTheme.GetPen(AppleTheme.AccentBlue, 1.5f), focusPath);
         }
 
         Font font = AppleTheme.GetFont(11.5f, _variant == AppleButtonVariant.Primary ? FontStyle.Bold : FontStyle.Regular, s);
@@ -229,9 +223,8 @@ public sealed class AppleSegmentedControl : Control
     private float _pillX;
     private float _fromPillX;
     private float _toPillX;
-    private long _animStartMs;
-    private bool _animActive;
-    private readonly System.Windows.Forms.Timer _animTimer;
+    private long _animStartTs;
+    private IDisposable? _animHandle;
     private bool _focusFromKeyboard;
 
     public event EventHandler? SelectedIndexChanged;
@@ -254,16 +247,12 @@ public sealed class AppleSegmentedControl : Control
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.Selectable | ControlStyles.ResizeRedraw, true);
         Cursor = Cursors.Hand;
         AccessibleRole = AccessibleRole.PageTabList;
-        _animTimer = new System.Windows.Forms.Timer { Interval = 8 };
-        _animTimer.Tick += OnAnimTick;
     }
 
     private void StopPillAnimation()
     {
-        if (!_animActive) return;
-        _animActive = false;
-        _animTimer.Stop();
-        AppleTheme.EndHighResAnimation();
+        _animHandle?.Dispose();
+        _animHandle = null;
     }
 
     public void SetSegments(params string[] labels)
@@ -296,47 +285,43 @@ public sealed class AppleSegmentedControl : Control
     private void StartPillAnimation()
     {
         _toPillX = GetTargetPillX(_selectedIndex);
+        StopPillAnimation();
         if (!IsHandleCreated || Width <= 4 || !AppleTheme.ShouldAnimate())
         {
-            StopPillAnimation();
             _pillX = _toPillX;
             Invalidate();
             return;
         }
 
         _fromPillX = _pillX;
-        _animStartMs = Stopwatch.GetTimestamp();
-        if (!_animActive)
-        {
-            _animActive = true;
-            AppleTheme.BeginHighResAnimation();
-        }
-        _animTimer.Start();
+        _animStartTs = Stopwatch.GetTimestamp();
+        _animHandle = AppleTheme.StartAnimation(this, OnVSyncFrame);
     }
 
-    private void OnAnimTick(object? sender, EventArgs e)
+    private bool OnVSyncFrame()
     {
-        double elapsedMs = (double)(Stopwatch.GetTimestamp() - _animStartMs) * 1000.0 / Stopwatch.Frequency;
-        double t = elapsedMs / 210.0;
+        double elapsedMs = (double)(Stopwatch.GetTimestamp() - _animStartTs) * 1000.0 / Stopwatch.Frequency;
+        double t = elapsedMs / 200.0;
         if (t >= 1.0)
         {
-            StopPillAnimation();
             _pillX = _toPillX;
+            _animHandle = null;
             Invalidate();
             Update();
-            return;
+            return false;
         }
 
         double eased = AppleTheme.EaseOutBack(t, 0.50);
         _pillX = (float)(_fromPillX + (_toPillX - _fromPillX) * eased);
         Invalidate();
         Update();
+        return true;
     }
 
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
-        if (!_animTimer.Enabled)
+        if (_animHandle is null)
             _pillX = GetTargetPillX(_selectedIndex);
         else
             _toPillX = GetTargetPillX(_selectedIndex);
@@ -415,28 +400,23 @@ public sealed class AppleSegmentedControl : Control
         float pad = 3f * s;
         var trackRect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
         using (var trackPath = AppleTheme.RoundedRect(trackRect, 9f * s))
-        using (var trackBrush = new SolidBrush(AppleTheme.BgInput))
-        using (var trackPen = new Pen(AppleTheme.BorderSubtle, 1f))
         {
-            g.FillPath(trackBrush, trackPath);
-            g.DrawPath(trackPen, trackPath);
+            g.FillPath(AppleTheme.GetBrush(AppleTheme.BgInput), trackPath);
+            g.DrawPath(AppleTheme.GetPen(AppleTheme.BorderSubtle, 1f), trackPath);
         }
 
         float segW = Math.Max(1f, (Width - pad * 2f) / Math.Max(1, _labels.Count));
         var pillRect = new RectangleF(_pillX, pad, segW, Math.Max(2f, Height - pad * 2f));
         using (var pillPath = AppleTheme.RoundedRect(pillRect, 7f * s))
-        using (var pillBrush = new SolidBrush(AppleTheme.BgElevated))
-        using (var pillPen = new Pen(AppleTheme.BorderStrong, 1f))
         {
-            g.FillPath(pillBrush, pillPath);
-            g.DrawPath(pillPen, pillPath);
+            g.FillPath(AppleTheme.GetBrush(AppleTheme.BgElevated), pillPath);
+            g.DrawPath(AppleTheme.GetPen(AppleTheme.BorderStrong, 1f), pillPath);
         }
 
         if (Focused && _focusFromKeyboard)
         {
             using var focusPath = AppleTheme.RoundedRect(trackRect, 9f * s);
-            using var focusPen = new Pen(AppleTheme.AccentBlue, 1.5f);
-            g.DrawPath(focusPen, focusPath);
+            g.DrawPath(AppleTheme.GetPen(AppleTheme.AccentBlue, 1.5f), focusPath);
         }
 
         Font activeFont = AppleTheme.GetFont(11.5f, FontStyle.Bold, s);
@@ -466,10 +446,7 @@ public sealed class AppleSegmentedControl : Control
     protected override void Dispose(bool disposing)
     {
         if (disposing)
-        {
             StopPillAnimation();
-            _animTimer.Dispose();
-        }
         base.Dispose(disposing);
     }
 }
@@ -483,9 +460,8 @@ public sealed class AppleToggleSwitch : Control
     private double _slideProgress;
     private double _fromProgress;
     private double _toProgress;
-    private long _animStartMs;
-    private bool _animActive;
-    private readonly System.Windows.Forms.Timer _animTimer;
+    private long _animStartTs;
+    private IDisposable? _animHandle;
 
     public event EventHandler? CheckedChanged;
 
@@ -508,16 +484,12 @@ public sealed class AppleToggleSwitch : Control
         TabStop = true;
         AccessibleRole = AccessibleRole.CheckButton;
         Margin = new Padding(0, 4, 8, 4);
-        _animTimer = new System.Windows.Forms.Timer { Interval = 8 };
-        _animTimer.Tick += OnAnimTick;
     }
 
     private void StopSlideAnimation()
     {
-        if (!_animActive) return;
-        _animActive = false;
-        _animTimer.Stop();
-        AppleTheme.EndHighResAnimation();
+        _animHandle?.Dispose();
+        _animHandle = null;
     }
 
     private float ScaleFactor => Math.Max(1.0f, DeviceDpi / 96f);
@@ -550,41 +522,37 @@ public sealed class AppleToggleSwitch : Control
     private void StartSlideAnimation()
     {
         _toProgress = _checked ? 1.0 : 0.0;
+        StopSlideAnimation();
         if (!IsHandleCreated || !AppleTheme.ShouldAnimate())
         {
-            StopSlideAnimation();
             _slideProgress = _toProgress;
             Invalidate();
             return;
         }
 
         _fromProgress = _slideProgress;
-        _animStartMs = Stopwatch.GetTimestamp();
-        if (!_animActive)
-        {
-            _animActive = true;
-            AppleTheme.BeginHighResAnimation();
-        }
-        _animTimer.Start();
+        _animStartTs = Stopwatch.GetTimestamp();
+        _animHandle = AppleTheme.StartAnimation(this, OnVSyncFrame);
     }
 
-    private void OnAnimTick(object? sender, EventArgs e)
+    private bool OnVSyncFrame()
     {
-        double elapsedMs = (double)(Stopwatch.GetTimestamp() - _animStartMs) * 1000.0 / Stopwatch.Frequency;
-        double t = elapsedMs / 200.0;
+        double elapsedMs = (double)(Stopwatch.GetTimestamp() - _animStartTs) * 1000.0 / Stopwatch.Frequency;
+        double t = elapsedMs / 195.0;
         if (t >= 1.0)
         {
-            StopSlideAnimation();
             _slideProgress = _toProgress;
+            _animHandle = null;
             Invalidate();
             Update();
-            return;
+            return false;
         }
 
         double eased = AppleTheme.EaseOutBack(t, 0.85);
         _slideProgress = _fromProgress + (_toProgress - _fromProgress) * eased;
         Invalidate();
         Update();
+        return true;
     }
 
     protected override void OnMouseEnter(EventArgs e) { _hovered = true; Invalidate(); base.OnMouseEnter(e); }
@@ -651,23 +619,19 @@ public sealed class AppleToggleSwitch : Control
             trackCol = ControlPaint.Light(trackCol, 0.06f);
 
         using (var trackPath = AppleTheme.RoundedRect(trackRect, trackH / 2f))
-        using (var trackBrush = new SolidBrush(trackCol))
-        {
-            g.FillPath(trackBrush, trackPath);
-        }
+            g.FillPath(AppleTheme.GetBrush(trackCol), trackPath);
 
         if (Focused && _focusFromKeyboard)
         {
             var focusRect = new RectangleF(0.5f, trackY - 0.5f, trackW + 1f, trackH + 1f);
             using var focusPath = AppleTheme.RoundedRect(focusRect, (trackH + 1f) / 2f);
-            using var focusPen = new Pen(AppleTheme.AccentBlue, 1.5f);
-            g.DrawPath(focusPen, focusPath);
+            g.DrawPath(AppleTheme.GetPen(AppleTheme.AccentBlue, 1.5f), focusPath);
         }
 
         float thumbDia = 18f * s;
         float pad = 2f * s;
-        float midT = _animActive ? (float)Math.Clamp((double)(Stopwatch.GetTimestamp() - _animStartMs) * 1000.0 / Stopwatch.Frequency / 200.0, 0.0, 1.0) : 0f;
-        float squash = _pressed ? 5f * s : (_animActive ? (float)(2.5 * s * Math.Sin(Math.PI * midT)) : 0f);
+        float midT = _animHandle is not null ? (float)Math.Clamp((double)(Stopwatch.GetTimestamp() - _animStartTs) * 1000.0 / Stopwatch.Frequency / 195.0, 0.0, 1.0) : 0f;
+        float squash = _pressed ? 5f * s : (_animHandle is not null ? (float)(2.5 * s * Math.Sin(Math.PI * midT)) : 0f);
         float thumbW = thumbDia + squash;
         float travel = trackW - pad * 2f - thumbDia;
         float rawX = trackRect.X + pad + (float)(travel * _slideProgress);
@@ -678,12 +642,10 @@ public sealed class AppleToggleSwitch : Control
         var thumbRect = new RectangleF(thumbX, trackY + pad, thumbW, thumbDia);
         var shadowRect = new RectangleF(thumbRect.X, thumbRect.Y + 1f * s, thumbRect.Width, thumbRect.Height);
         using (var shadowPath = AppleTheme.RoundedRect(shadowRect, thumbDia / 2f))
-        using (var shadowBrush = new SolidBrush(Color.FromArgb(76, 0, 0, 0)))
-            g.FillPath(shadowBrush, shadowPath);
+            g.FillPath(AppleTheme.GetBrush(Color.FromArgb(76, 0, 0, 0)), shadowPath);
 
         using (var thumbPath = AppleTheme.RoundedRect(thumbRect, thumbDia / 2f))
-        using (var thumbBrush = new SolidBrush(Color.White))
-            g.FillPath(thumbBrush, thumbPath);
+            g.FillPath(AppleTheme.GetBrush(Color.White), thumbPath);
 
         if (!string.IsNullOrEmpty(Text))
         {
@@ -702,10 +664,7 @@ public sealed class AppleToggleSwitch : Control
     protected override void Dispose(bool disposing)
     {
         if (disposing)
-        {
             StopSlideAnimation();
-            _animTimer.Dispose();
-        }
         base.Dispose(disposing);
     }
 }
@@ -841,18 +800,15 @@ public sealed class AppleDropdown : Control
         Color border = _menuOpen ? AppleTheme.AccentBlue : (_hovered ? AppleTheme.BorderStrong : AppleTheme.BorderInput);
 
         using (var path = AppleTheme.RoundedRect(rect, 8f * s))
-        using (var bgBrush = new SolidBrush(bg))
-        using (var pen = new Pen(border, 1f))
         {
-            g.FillPath(bgBrush, path);
-            g.DrawPath(pen, path);
+            g.FillPath(AppleTheme.GetBrush(bg), path);
+            g.DrawPath(AppleTheme.GetPen(border, 1f), path);
         }
 
         if (Focused && _focusFromKeyboard)
         {
             using var focusPath = AppleTheme.RoundedRect(rect, 8f * s);
-            using var focusPen = new Pen(AppleTheme.AccentBlue, 1.5f);
-            g.DrawPath(focusPen, focusPath);
+            g.DrawPath(AppleTheme.GetPen(AppleTheme.AccentBlue, 1.5f), focusPath);
         }
 
         int chevronArea = (int)Math.Round(22 * s);
@@ -913,6 +869,7 @@ public sealed class AppleStepper : Control
     private int _hoverZone;
     private int _pressZone;
     private bool _focusFromKeyboard;
+    private readonly System.Windows.Forms.Timer _repeatTimer;
 
     public event EventHandler? ValueChanged;
 
@@ -959,6 +916,23 @@ public sealed class AppleStepper : Control
         Cursor = Cursors.Hand;
         TabStop = true;
         AccessibleRole = AccessibleRole.SpinButton;
+        _repeatTimer = new System.Windows.Forms.Timer { Interval = 380 };
+        _repeatTimer.Tick += (_, _) =>
+        {
+            if (_pressZone == 0)
+            {
+                _repeatTimer.Stop();
+                return;
+            }
+            _repeatTimer.Interval = 65;
+            Value = _value + _pressZone * _step;
+        };
+    }
+
+    private void StopRepeat()
+    {
+        _repeatTimer.Stop();
+        _repeatTimer.Interval = 380;
     }
 
     private float ScaleFactor => Math.Max(1.0f, DeviceDpi / 96f);
@@ -972,6 +946,13 @@ public sealed class AppleStepper : Control
         return 0;
     }
 
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        if (e.Delta == 0) return;
+        Value = _value + (e.Delta > 0 ? _step : -_step);
+    }
+
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
@@ -982,6 +963,7 @@ public sealed class AppleStepper : Control
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
+        StopRepeat();
         _hoverZone = 0;
         _pressZone = 0;
         Invalidate();
@@ -998,6 +980,8 @@ public sealed class AppleStepper : Control
         {
             _pressZone = z;
             Value = _value + z * _step;
+            _repeatTimer.Interval = 380;
+            _repeatTimer.Start();
             Invalidate();
         }
     }
@@ -1005,12 +989,15 @@ public sealed class AppleStepper : Control
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
+        StopRepeat();
         if (_pressZone != 0) { _pressZone = 0; Invalidate(); }
     }
 
     protected override void OnLostFocus(EventArgs e)
     {
+        StopRepeat();
         _focusFromKeyboard = false;
+        _pressZone = 0;
         Invalidate();
         base.OnLostFocus(e);
     }
@@ -1042,30 +1029,22 @@ public sealed class AppleStepper : Control
         float radius = 8f * s;
 
         using (var path = AppleTheme.RoundedRect(rect, radius))
-        using (var bgBrush = new SolidBrush(AppleTheme.BgInput))
         {
-            g.FillPath(bgBrush, path);
+            g.FillPath(AppleTheme.GetBrush(AppleTheme.BgInput), path);
             g.SetClip(path);
 
             float btnW = ButtonZoneWidth;
             if (_hoverZone == -1 || _pressZone == -1)
-            {
-                using var b = new SolidBrush(_pressZone == -1 ? AppleTheme.BgBtnPressed : AppleTheme.BgElevated);
-                g.FillRectangle(b, 0, 0, btnW, Height);
-            }
+                g.FillRectangle(AppleTheme.GetBrush(_pressZone == -1 ? AppleTheme.BgBtnPressed : AppleTheme.BgElevated), 0, 0, btnW, Height);
             if (_hoverZone == 1 || _pressZone == 1)
-            {
-                using var b = new SolidBrush(_pressZone == 1 ? AppleTheme.BgBtnPressed : AppleTheme.BgElevated);
-                g.FillRectangle(b, Width - btnW, 0, btnW, Height);
-            }
+                g.FillRectangle(AppleTheme.GetBrush(_pressZone == 1 ? AppleTheme.BgBtnPressed : AppleTheme.BgElevated), Width - btnW, 0, btnW, Height);
 
-            using var divPen = new Pen(AppleTheme.DividerRow, 1f);
+            Pen divPen = AppleTheme.GetPen(AppleTheme.DividerRow, 1f);
             g.DrawLine(divPen, btnW, 4f * s, btnW, Height - 4f * s);
             g.DrawLine(divPen, Width - btnW, 4f * s, Width - btnW, Height - 4f * s);
             g.ResetClip();
 
-            using var borderPen = new Pen(Focused && _focusFromKeyboard ? AppleTheme.AccentBlue : AppleTheme.BorderInput, Focused && _focusFromKeyboard ? 1.5f : 1f);
-            g.DrawPath(borderPen, path);
+            g.DrawPath(AppleTheme.GetPen(Focused && _focusFromKeyboard ? AppleTheme.AccentBlue : AppleTheme.BorderInput, Focused && _focusFromKeyboard ? 1.5f : 1f), path);
         }
 
         float bz = ButtonZoneWidth;
@@ -1089,5 +1068,12 @@ public sealed class AppleStepper : Control
         TextRenderer.DrawText(g, valStr, valFont, new Rectangle((int)Math.Round(bz), 0, Math.Max(10, (int)Math.Round(Width - bz * 2f)), Height),
             AppleTheme.TextPrimary,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            _repeatTimer.Dispose();
+        base.Dispose(disposing);
     }
 }

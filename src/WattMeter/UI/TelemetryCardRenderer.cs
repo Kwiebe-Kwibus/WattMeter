@@ -3,16 +3,16 @@ using System.Globalization;
 
 namespace WattMeter;
 
+internal readonly record struct SparkScrubResult(double Value, double AgeSeconds, int PointIndex);
+
 internal static class TelemetryCardRenderer
 {
     public static RectangleF DrawHeader(
         Graphics g,
         float s,
-        int width,
         bool inSensorPicker,
         int backBtnRight,
-        int resetBtnLeft,
-        bool resetBtnVisible,
+        int rightActionLeft,
         int closeBtnLeft,
         string appVersion,
         TelemetrySnapshot? snap,
@@ -86,7 +86,7 @@ internal static class TelemetryCardRenderer
         };
 
         float pillX = verX + verSz.Width + 8 * s;
-        float rightLimit = (resetBtnVisible ? resetBtnLeft : closeBtnLeft) - 8 * s;
+        float rightLimit = rightActionLeft - 8 * s;
         float maxPillW = rightLimit - pillX;
         float pillH = 18f * s;
         float pillY = headerTop + (headerH - pillH) / 2f;
@@ -98,11 +98,9 @@ internal static class TelemetryCardRenderer
     public static void DrawAdminBanner(Graphics g, float s, int width, float y)
     {
         var bannerRect = new RectangleF(14 * s, y, width - 28 * s, 28 * s);
-        using var bg = new SolidBrush(AppleTheme.AccentAmberTint);
-        using var pen = new Pen(AppleTheme.AccentAmberBorder, 1f);
         using var path = AppleTheme.RoundedRect(bannerRect, 12f * s);
-        g.FillPath(bg, path);
-        g.DrawPath(pen, path);
+        g.FillPath(AppleTheme.GetBrush(AppleTheme.AccentAmberTint), path);
+        g.DrawPath(AppleTheme.GetPen(AppleTheme.AccentAmberBorder, 1f), path);
 
         Font font = AppleTheme.GetFont(10.5f, FontStyle.Regular, s);
         TextRenderer.DrawText(
@@ -114,14 +112,13 @@ internal static class TelemetryCardRenderer
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
     }
 
-    public static RectangleF DrawMetricRow(
+    public static RectangleF DrawHeroPowerCard(
         Graphics g,
         float s,
         int width,
         float y,
         float h,
         bool hovered,
-        Brush mutedBrush,
         string title,
         string subtitle,
         string primaryValue,
@@ -129,14 +126,12 @@ internal static class TelemetryCardRenderer
         Color pillColor,
         MetricHistory? history,
         Color sparkColor,
-        string? extraStat,
+        TelemetrySnapshot? wallBreakdown,
+        double restBase,
+        float? scrubRelX,
+        out RectangleF sparkRect,
         out RectangleF wallBarRect,
-        out string wallBarTooltip,
-        bool signedStats = false,
-        double? batteryPercent = null,
-        TelemetrySnapshot? wallBreakdown = null,
-        double restBase = 0,
-        string? statsOverride = null)
+        out string wallBarTooltip)
     {
         wallBarRect = RectangleF.Empty;
         wallBarTooltip = "";
@@ -145,91 +140,251 @@ internal static class TelemetryCardRenderer
         float cardW = width - cardX * 2;
         var cardRect = new RectangleF(cardX, y, cardW, h);
 
-        using (var cardPath = AppleTheme.RoundedRect(cardRect, 12f * s))
-        using (var cardBrush = new SolidBrush(hovered ? AppleTheme.BgCardHover : AppleTheme.BgCard))
-        using (var cardPen = new Pen(hovered ? AppleTheme.BorderCardHover : AppleTheme.BorderSubtle, 1f))
+        using (var cardPath = AppleTheme.RoundedRect(cardRect, 14f * s))
         {
-            g.FillPath(cardBrush, cardPath);
-            g.DrawPath(cardPen, cardPath);
+            g.FillPath(AppleTheme.GetBrush(hovered ? Color.FromArgb(0x2B, 0x2B, 0x31) : Color.FromArgb(0x26, 0x26, 0x2B)), cardPath);
+            g.DrawPath(AppleTheme.GetPen(hovered ? AppleTheme.BorderCardHover : AppleTheme.BorderStrong, 1f), cardPath);
+        }
+
+        // Subtle top specular highlight anchors the hero card visually.
+        g.DrawLine(AppleTheme.GetPen(Color.FromArgb(46, 255, 255, 255), 1f), cardRect.X + 14f * s, cardRect.Y + 1f, cardRect.Right - 14f * s, cardRect.Y + 1f);
+
+        float padX = cardX + 14 * s;
+        float rightEdge = cardRect.Right - 14 * s;
+
+        Font titleFont = AppleTheme.GetFont(11.5f, FontStyle.Bold, s);
+        Font subFont = AppleTheme.GetFont(10.0f, FontStyle.Regular, s);
+        Font heroValFont = AppleTheme.GetFont(24.0f, FontStyle.Bold, s);
+        Font pillFont = AppleTheme.GetFont(9.2f, FontStyle.Bold, s);
+        Font statFont = AppleTheme.GetFont(9.8f, FontStyle.Regular, s);
+
+        int valW = MeasureTabularWidth(g, primaryValue, heroValFont);
+        var valRect = new Rectangle((int)Math.Round(rightEdge - valW - 2), (int)Math.Round(y + 8 * s), valW + 2, (int)Math.Round(30 * s));
+        DrawTabularText(g, primaryValue, heroValFont, valRect, AppleTheme.TextPrimary, alignRight: true);
+
+        Size titleSz = TextRenderer.MeasureText(g, title, titleFont, Size.Empty, TextFormatFlags.NoPadding);
+        int titleMaxW = Math.Max(40, valRect.Left - (int)Math.Round(padX) - (int)Math.Round(46 * s));
+        TextRenderer.DrawText(
+            g,
+            title,
+            titleFont,
+            new Rectangle((int)Math.Round(padX), (int)Math.Round(y + 10 * s), Math.Min(titleSz.Width + 2, titleMaxW), (int)Math.Round(17 * s)),
+            AppleTheme.TextSecondary,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+
+        if (!string.IsNullOrEmpty(pillText))
+        {
+            float pillX = padX + Math.Min(titleSz.Width, titleMaxW) + 7 * s;
+            float maxPillW = valRect.Left - pillX - 6 * s;
+            if (maxPillW > 24 * s)
+                DrawPill(g, s, pillText, pillFont, pillColor, pillX, y + 10.5f * s, maxPillW, 16f * s);
+        }
+
+        var subRect = new Rectangle((int)Math.Round(padX), (int)Math.Round(y + 28 * s), Math.Max(40, valRect.Left - (int)Math.Round(padX) - (int)Math.Round(8 * s)), (int)Math.Round(14 * s));
+        TextRenderer.DrawText(
+            g,
+            subtitle,
+            subFont,
+            subRect,
+            AppleTheme.TextMuted,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+
+        if (wallBreakdown is not null)
+        {
+            wallBarRect = new RectangleF(padX, y + 48 * s, rightEdge - padX, 20 * s);
+            wallBarTooltip = DrawWallShareBar(g, s, padX, y + 48 * s, rightEdge - padX, wallBreakdown, restBase);
+        }
+
+        SparkScrubResult? scrub = scrubRelX.HasValue && history is not null && history.Points.Count >= 2
+            ? FindNearestSparkPoint(history.Points, scrubRelX.Value)
+            : null;
+
+        string statText = scrub.HasValue
+            ? FormatScrubText(scrub.Value, false, null, false)
+            : FormatHistoryStats(history, signed: false);
+
+        float rowWidth = rightEdge - padX;
+        float statTextW = MeasureTabularWidth(g, statText, statFont) + 6f * s;
+        float sparkW = ComputeSparklineWidth(rowWidth, statTextW, s);
+        float sparkH = 26f * s;
+        float sparkY = y + h - sparkH - 9f * s;
+
+        sparkRect = new RectangleF(padX, sparkY, sparkW, sparkH);
+        DrawSparkline(g, sparkRect, history, sparkColor, zeroCenter: false, scrub);
+
+        var statRect = new Rectangle((int)Math.Round(sparkRect.Right + 10 * s), (int)Math.Round(sparkY), Math.Max(20, (int)Math.Round(rightEdge - (sparkRect.Right + 10 * s))), (int)Math.Round(sparkH));
+        DrawTabularText(g, statText, statFont, statRect, scrub.HasValue ? AppleTheme.TextPrimary : AppleTheme.TextMuted, alignRight: true);
+
+        return cardRect;
+    }
+
+    public static RectangleF DrawMetricRow(
+        Graphics g,
+        float s,
+        int width,
+        float y,
+        float h,
+        bool hovered,
+        string title,
+        string subtitle,
+        string primaryValue,
+        string? pillText,
+        Color pillColor,
+        MetricHistory? history,
+        Color sparkColor,
+        string? extraStat,
+        float? scrubRelX,
+        out RectangleF sparkRect,
+        out RectangleF removeRect,
+        bool signedStats = false,
+        double? batteryPercent = null,
+        string? statsOverride = null,
+        string? customSensorType = null,
+        bool useFahrenheit = false,
+        bool showRemoveAction = false,
+        bool removeHovered = false)
+    {
+        removeRect = RectangleF.Empty;
+
+        float cardX = 14 * s;
+        float cardW = width - cardX * 2;
+        var cardRect = new RectangleF(cardX, y, cardW, h);
+
+        using (var cardPath = AppleTheme.RoundedRect(cardRect, 12f * s))
+        {
+            g.FillPath(AppleTheme.GetBrush(hovered ? AppleTheme.BgCardHover : AppleTheme.BgCard), cardPath);
+            g.DrawPath(AppleTheme.GetPen(hovered ? AppleTheme.BorderCardHover : AppleTheme.BorderSubtle, 1f), cardPath);
         }
 
         if (hovered)
-        {
-            using var specPen = new Pen(AppleTheme.BorderSpecular, 1f);
-            g.DrawLine(specPen, cardRect.X + 12f * s, cardRect.Y + 1f, cardRect.Right - 12f * s, cardRect.Y + 1f);
-        }
+            g.DrawLine(AppleTheme.GetPen(AppleTheme.BorderSpecular, 1f), cardRect.X + 12f * s, cardRect.Y + 1f, cardRect.Right - 12f * s, cardRect.Y + 1f);
 
         float padX = cardX + 12 * s;
         float rightEdge = cardRect.Right - 12 * s;
 
-        Font titleFont = AppleTheme.GetFont(12.5f, FontStyle.Bold, s);
-        Font subFont = AppleTheme.GetFont(10.2f, FontStyle.Regular, s);
+        Font titleFont = AppleTheme.GetFont(12.2f, FontStyle.Bold, s);
+        Font subFont = AppleTheme.GetFont(10.0f, FontStyle.Regular, s);
         Font valFont = AppleTheme.GetFont(14.5f, FontStyle.Bold, s);
-        Font pillFont = AppleTheme.GetFont(10.2f, FontStyle.Bold, s);
-        Font statFont = AppleTheme.GetFont(9.8f, FontStyle.Regular, s);
+        Font pillFont = AppleTheme.GetFont(10.0f, FontStyle.Bold, s);
+        Font statFont = AppleTheme.GetFont(9.6f, FontStyle.Regular, s);
 
         int row1Y = (int)Math.Round(y + 6 * s);
         int row1H = (int)Math.Round(20 * s);
-        float pillH = 19f * s;
-        int valW = TextRenderer.MeasureText(g, primaryValue, valFont, Size.Empty, TextFormatFlags.NoPadding).Width;
+        float pillH = 18.5f * s;
+        int valW = MeasureTabularWidth(g, primaryValue, valFont);
 
         if (!string.IsNullOrEmpty(pillText))
         {
-            Size pillSz = TextRenderer.MeasureText(g, pillText, pillFont, Size.Empty, TextFormatFlags.NoPadding);
-            float pillW = pillSz.Width + 12 * s;
+            int pillTextW = MeasureTabularWidth(g, pillText, pillFont);
+            float pillW = pillTextW + 12 * s;
             float pillX = rightEdge - pillW;
-            DrawPill(g, s, pillText, pillFont, pillColor, pillX, y + 6.5f * s, pillW + 2, pillH);
+            DrawTabularPill(g, s, pillText, pillFont, pillColor, pillX, y + 6.5f * s, pillW, pillH);
 
             int valRight = (int)Math.Round(pillX - 6 * s);
-            int titleW = Math.Max(20, valRight - valW - (int)Math.Round(8 * s) - (int)Math.Round(padX));
-            TextRenderer.DrawText(g, primaryValue, valFont, new Rectangle((int)Math.Round(padX), row1Y, Math.Max(20, valRight - (int)Math.Round(padX)), row1H),
-                AppleTheme.TextPrimary, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+            var valRect = new Rectangle(valRight - valW - 2, row1Y, valW + 2, row1H);
+            DrawTabularText(g, primaryValue, valFont, valRect, AppleTheme.TextPrimary, alignRight: true);
+
+            int titleW = Math.Max(20, valRect.Left - (int)Math.Round(8 * s) - (int)Math.Round(padX));
             TextRenderer.DrawText(g, title, titleFont, new Rectangle((int)Math.Round(padX), row1Y, titleW, row1H),
                 AppleTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
         }
         else
         {
             var r1 = new Rectangle((int)Math.Round(padX), row1Y, Math.Max(20, (int)Math.Round(rightEdge - padX)), row1H);
+            DrawTabularText(g, primaryValue, valFont, r1, AppleTheme.TextPrimary, alignRight: true);
             int titleW = Math.Max(20, r1.Width - valW - (int)Math.Round(8 * s));
-            TextRenderer.DrawText(g, primaryValue, valFont, r1, AppleTheme.TextPrimary,
-                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
             TextRenderer.DrawText(g, title, titleFont, new Rectangle(r1.X, r1.Y, titleW, r1.Height),
                 AppleTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
         }
 
-        var subRect = new Rectangle((int)Math.Round(padX), (int)Math.Round(y + 26 * s), Math.Max(20, (int)Math.Round(rightEdge - padX)), (int)Math.Round(15 * s));
+        int subRight = (int)Math.Round(rightEdge);
+        if (showRemoveAction)
+        {
+            float chipSz = 16f * s;
+            removeRect = new RectangleF(rightEdge - chipSz, y + 25.5f * s, chipSz, chipSz);
+            using var chipPath = AppleTheme.RoundedRect(removeRect, 5f * s);
+            g.FillPath(AppleTheme.GetBrush(removeHovered ? Color.FromArgb(120, AppleTheme.AccentRed) : AppleTheme.BgElevated), chipPath);
+            g.DrawPath(AppleTheme.GetPen(removeHovered ? AppleTheme.AccentRed : AppleTheme.BorderStrong, 1f), chipPath);
+            Font xFont = AppleTheme.GetFont(9.5f, FontStyle.Bold, s);
+            TextRenderer.DrawText(
+                g,
+                "×",
+                xFont,
+                new Rectangle((int)Math.Round(removeRect.X), (int)Math.Round(removeRect.Y), (int)Math.Round(removeRect.Width), (int)Math.Round(removeRect.Height)),
+                removeHovered ? AppleTheme.TextPrimary : AppleTheme.TextMuted,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+            subRight = (int)Math.Round(removeRect.Left - 6 * s);
+        }
+
+        var subRect = new Rectangle((int)Math.Round(padX), (int)Math.Round(y + 25 * s), Math.Max(20, subRight - (int)Math.Round(padX)), (int)Math.Round(15 * s));
         TextRenderer.DrawText(g, subtitle, subFont, subRect, AppleTheme.TextMuted,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
 
-        bool hasBar = batteryPercent.HasValue || wallBreakdown is not null;
+        bool hasBar = batteryPercent.HasValue;
         if (batteryPercent.HasValue)
-        {
-            DrawBatteryBar(g, s, padX, y + 42 * s, rightEdge - padX, batteryPercent.Value, pillColor);
-        }
-        else if (wallBreakdown is not null)
-        {
-            wallBarRect = new RectangleF(padX, y + 42 * s, rightEdge - padX, 16 * s);
-            wallBarTooltip = DrawWallShareBar(g, s, padX, y + 42 * s, rightEdge - padX, wallBreakdown, restBase, mutedBrush);
-        }
+            DrawBatteryBar(g, s, padX, y + 41 * s, rightEdge - padX, batteryPercent.Value, pillColor);
 
-        string statText = statsOverride ?? FormatHistoryStats(history, signedStats);
-        if (!string.IsNullOrEmpty(extraStat))
-            statText = $"{statText} · {extraStat}";
+        SparkScrubResult? scrub = scrubRelX.HasValue && history is not null && history.Points.Count >= 2
+            ? FindNearestSparkPoint(history.Points, scrubRelX.Value)
+            : null;
+
+        string statText;
+        if (scrub.HasValue)
+        {
+            statText = FormatScrubText(scrub.Value, signedStats, customSensorType, useFahrenheit);
+        }
+        else
+        {
+            statText = statsOverride ?? FormatHistoryStats(history, signedStats);
+            if (!string.IsNullOrEmpty(extraStat))
+                statText = $"{statText} · {extraStat}";
+        }
 
         float rowWidth = rightEdge - padX;
-        float statTextW = TextRenderer.MeasureText(g, statText, statFont, Size.Empty, TextFormatFlags.NoPadding).Width + 4f * s;
+        float statTextW = MeasureTabularWidth(g, statText, statFont) + 6f * s;
         float sparkW = ComputeSparklineWidth(rowWidth, statTextW, s);
-        float sparkH = hasBar ? 17 * s : 24 * s;
+        float sparkH = hasBar ? 16 * s : 21 * s;
         float sparkY = y + h - sparkH - 6 * s;
 
-        var sparkRect = new RectangleF(padX, sparkY, sparkW, sparkH);
-        DrawSparkline(g, sparkRect, history, sparkColor, signedStats);
+        sparkRect = new RectangleF(padX, sparkY, sparkW, sparkH);
+        DrawSparkline(g, sparkRect, history, sparkColor, signedStats, scrub);
 
         var statRect = new Rectangle((int)Math.Round(sparkRect.Right + 10 * s), (int)Math.Round(sparkY), Math.Max(20, (int)Math.Round(rightEdge - (sparkRect.Right + 10 * s))), (int)Math.Round(sparkH));
-        TextRenderer.DrawText(g, statText, statFont, statRect, AppleTheme.TextMuted,
-            TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+        DrawTabularText(g, statText, statFont, statRect, scrub.HasValue ? AppleTheme.TextPrimary : AppleTheme.TextMuted, alignRight: true);
 
         return cardRect;
+    }
+
+    internal static SparkScrubResult? FindNearestSparkPoint(IReadOnlyList<(DateTime Time, double Value)> pts, float relX)
+    {
+        if (pts.Count == 0) return null;
+        float clampedRel = Math.Clamp(relX, 0f, 1f);
+        DateTime end = pts[^1].Time;
+        DateTime targetTime = end - TimeSpan.FromSeconds((1.0 - clampedRel) * 60.0);
+
+        int bestIdx = 0;
+        double bestDiff = double.MaxValue;
+        for (int i = 0; i < pts.Count; i++)
+        {
+            double diff = Math.Abs((pts[i].Time - targetTime).TotalSeconds);
+            if (diff < bestDiff)
+            {
+                bestDiff = diff;
+                bestIdx = i;
+            }
+        }
+
+        double age = Math.Max(0.0, (end - pts[bestIdx].Time).TotalSeconds);
+        return new SparkScrubResult(pts[bestIdx].Value, age, bestIdx);
+    }
+
+    private static string FormatScrubText(SparkScrubResult scrub, bool signed, string? customSensorType, bool useFahrenheit)
+    {
+        string valueText = customSensorType is not null
+            ? PowerCalculator.FormatSensorValue(scrub.Value, customSensorType, useFahrenheit)
+            : PowerCalculator.FormatWatts(scrub.Value, signed: signed);
+        string ageText = scrub.AgeSeconds < 1.5 ? "now" : $"{Math.Round(scrub.AgeSeconds):F0}s ago";
+        return $"{valueText} · {ageText}";
     }
 
     internal static float ComputeSparklineWidth(float rowWidth, float statTextWidth, float scale)
@@ -248,18 +403,16 @@ internal static class TelemetryCardRenderer
     {
         float h = 4f * s;
         var bg = new RectangleF(x, y, w, h);
-        using var bgBrush = new SolidBrush(Color.FromArgb(30, 36, 48));
         using var bgPath = AppleTheme.RoundedRect(bg, h / 2f);
-        g.FillPath(bgBrush, bgPath);
+        g.FillPath(AppleTheme.GetBrush(Color.FromArgb(30, 36, 48)), bgPath);
 
         float fillW = Math.Max(h, (float)(Math.Clamp(percent, 0, 100) / 100.0 * w));
         var fg = new RectangleF(x, y, fillW, h);
-        using var fgBrush = new SolidBrush(fillColor);
         using var fgPath = AppleTheme.RoundedRect(fg, h / 2f);
-        g.FillPath(fgBrush, fgPath);
+        g.FillPath(AppleTheme.GetBrush(fillColor), fgPath);
     }
 
-    private static string DrawWallShareBar(Graphics g, float s, float x, float y, float w, TelemetrySnapshot snap, double restBase, Brush mutedBrush)
+    private static string DrawWallShareBar(Graphics g, float s, float x, float y, float w, TelemetrySnapshot snap, double restBase)
     {
         double cpu = Math.Max(0, snap.CpuPowerW ?? 0);
         double dgpu = Math.Max(0, snap.DgpuPowerW ?? 0);
@@ -267,55 +420,65 @@ internal static class TelemetryCardRenderer
         double total = cpu + dgpu + restBase + chg;
         if (total <= 0.1) return "";
 
-        float h = 4f * s;
+        float h = 5f * s;
         var bg = new RectangleF(x, y, w, h);
-        using var bgBrush = new SolidBrush(Color.FromArgb(30, 36, 48));
         using var bgPath = AppleTheme.RoundedRect(bg, h / 2f);
-        g.FillPath(bgBrush, bgPath);
+        g.FillPath(AppleTheme.GetBrush(Color.FromArgb(30, 36, 48)), bgPath);
 
+        var legend = new List<(string Label, Color Color)>(4);
+        var tipParts = new List<string>(4);
+        var segs = new List<(double Val, Color Col, string Name)>(4);
+
+        if (cpu > 0.05) segs.Add((cpu, AppleTheme.AccentBlue, "CPU"));
+        if (dgpu > 0.05) segs.Add((dgpu, AppleTheme.AccentPurple, "dGPU"));
+        if (restBase > 0.05) segs.Add((restBase, AppleTheme.TextTertiary, "Base"));
+        if (chg > 0.05) segs.Add((chg, AppleTheme.AccentGreen, "Chg"));
+
+        GraphicsState state = g.Save();
+        g.SetClip(bgPath);
         float cx = x;
-        var legend = new List<(string Label, Color Color)>();
-        var tipParts = new List<string>();
-
-        void DrawSegment(double val, Color c, string name)
+        for (int i = 0; i < segs.Count; i++)
         {
-            if (val <= 0.05) return;
-            float sw = (float)(val / total * w);
-            using var b = new SolidBrush(c);
-            g.FillRectangle(b, cx, y, sw, h);
+            var (val, col, name) = segs[i];
+            float sw = i == segs.Count - 1 ? Math.Max(0f, x + w - cx) : (float)(val / total * w);
+            g.FillRectangle(AppleTheme.GetBrush(col), cx, y, sw, h);
+            if (i > 0)
+                g.DrawLine(AppleTheme.GetPen(Color.FromArgb(0x26, 0x26, 0x2B), Math.Max(1f, s)), cx, y, cx, y + h);
             cx += sw;
-            legend.Add((name, c));
+            legend.Add((name, col));
             tipParts.Add(string.Create(CultureInfo.InvariantCulture, $"{name} {val:F1}W"));
         }
+        g.Restore(state);
 
-        DrawSegment(cpu, AppleTheme.AccentBlue, "CPU");
-        DrawSegment(dgpu, AppleTheme.AccentPurple, "dGPU");
-        DrawSegment(restBase, AppleTheme.TextTertiary, "Base");
-        DrawSegment(chg, AppleTheme.AccentGreen, "Chg");
-
-        Font legFont = AppleTheme.GetFont(8.5f, FontStyle.Regular, s);
-        float lx = x;
-        float ly = y + h + 2 * s;
+        Font legFont = AppleTheme.GetFont(9.0f, FontStyle.Regular, s);
+        int lx = (int)Math.Round(x);
+        int ly = (int)Math.Round(y + h + 3 * s);
+        int legH = Math.Max(10, (int)Math.Round(12 * s));
+        float dotDia = 5f * s;
         foreach (var (label, col) in legend)
         {
-            using var dotBrush = new SolidBrush(col);
-            g.FillRectangle(dotBrush, lx, ly + 3 * s, 5 * s, 5 * s);
-            lx += 7 * s;
-            g.DrawString(label, legFont, mutedBrush, lx, ly);
-            lx += g.MeasureString(label, legFont).Width + 6 * s;
+            g.FillEllipse(AppleTheme.GetBrush(col), lx, ly + (legH - dotDia) / 2f, dotDia, dotDia);
+            lx += (int)Math.Round(dotDia + 4 * s);
+            int lblW = TextRenderer.MeasureText(g, label, legFont, Size.Empty, TextFormatFlags.NoPadding).Width;
+            TextRenderer.DrawText(
+                g,
+                label,
+                legFont,
+                new Rectangle(lx, ly, lblW + 2, legH),
+                AppleTheme.TextMuted,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+            lx += lblW + (int)Math.Round(9 * s);
         }
 
         return string.Join(" · ", tipParts);
     }
 
-    private static void DrawSparkline(Graphics g, RectangleF area, MetricHistory? history, Color color, bool zeroCenter)
+    private static void DrawSparkline(Graphics g, RectangleF area, MetricHistory? history, Color color, bool zeroCenter, SparkScrubResult? scrub)
     {
-        using var bgBrush = new SolidBrush(AppleTheme.BgInput);
-        using var bgPen = new Pen(AppleTheme.BorderSubtle, 1f);
         using var bgPath = AppleTheme.RoundedRect(area, 6f);
-        g.FillPath(bgBrush, bgPath);
+        g.FillPath(AppleTheme.GetBrush(AppleTheme.BgInput), bgPath);
 
-        using var midPen = new Pen(Color.FromArgb(34, 148, 163, 184), 1f) { DashStyle = DashStyle.Dot };
+        using var midPen = new Pen(Color.FromArgb(30, 148, 163, 184), 1f) { DashStyle = DashStyle.Dot };
         float midY = area.Y + area.Height / 2f;
         g.DrawLine(midPen, area.X + 2, midY, area.Right - 2, midY);
 
@@ -336,14 +499,22 @@ internal static class TelemetryCardRenderer
             DateTime start = end - TimeSpan.FromSeconds(60);
 
             var poly = new PointF[pts.Count];
+            float peakY = area.Bottom;
             for (int i = 0; i < pts.Count; i++)
             {
                 double tNorm = Math.Clamp((pts[i].Time - start).TotalSeconds / 60.0, 0.0, 1.0);
                 double vNorm = Math.Clamp((pts[i].Value - min) / span, 0.0, 1.0);
-                float px = area.X + 1f + (float)(tNorm * (area.Width - 2f));
-                float py = area.Bottom - 2f - (float)(vNorm * (area.Height - 4f));
+                float px = area.X + 2f + (float)(tNorm * (area.Width - 4f));
+                float py = area.Bottom - 2.5f - (float)(vNorm * (area.Height - 5f));
                 poly[i] = new PointF(px, py);
+                if (py < peakY) peakY = py;
             }
+
+            GraphicsState state = g.Save();
+            g.SetClip(bgPath);
+
+            using var peakPen = new Pen(Color.FromArgb(44, color), 1f) { DashStyle = DashStyle.Dash };
+            g.DrawLine(peakPen, area.X + 2f, peakY, area.Right - 2f, peakY);
 
             using var fillPath = new GraphicsPath();
             fillPath.AddCurve(poly, 0.25f);
@@ -352,27 +523,38 @@ internal static class TelemetryCardRenderer
 
             using var gradBrush = new LinearGradientBrush(
                 area,
-                Color.FromArgb(70, color),
+                Color.FromArgb(72, color),
                 Color.FromArgb(6, color),
                 LinearGradientMode.Vertical);
-            using var pen = new Pen(color, 1.5f);
-
-            GraphicsState state = g.Save();
-            g.SetClip(bgPath);
             g.FillPath(gradBrush, fillPath);
-            g.DrawCurve(pen, poly, 0.25f);
+            g.DrawCurve(AppleTheme.GetPen(color, 1.5f), poly, 0.25f);
+
+            // Live glowing dot on latest reading.
+            PointF last = poly[^1];
+            g.FillEllipse(AppleTheme.GetBrush(Color.FromArgb(80, color)), last.X - 4f, last.Y - 4f, 8f, 8f);
+            g.FillEllipse(AppleTheme.GetBrush(color), last.X - 2.2f, last.Y - 2.2f, 4.4f, 4.4f);
+            g.FillEllipse(AppleTheme.GetBrush(Color.White), last.X - 0.9f, last.Y - 0.9f, 1.8f, 1.8f);
+
+            if (scrub.HasValue && scrub.Value.PointIndex >= 0 && scrub.Value.PointIndex < poly.Length)
+            {
+                PointF sp = poly[scrub.Value.PointIndex];
+                g.DrawLine(AppleTheme.GetPen(Color.FromArgb(140, 255, 255, 255), 1f), sp.X, area.Y + 1f, sp.X, area.Bottom - 1f);
+                g.FillEllipse(AppleTheme.GetBrush(Color.FromArgb(95, color)), sp.X - 4.5f, sp.Y - 4.5f, 9f, 9f);
+                g.FillEllipse(AppleTheme.GetBrush(Color.White), sp.X - 2f, sp.Y - 2f, 4f, 4f);
+            }
+
             g.Restore(state);
         }
 
-        g.DrawPath(bgPen, bgPath);
+        g.DrawPath(AppleTheme.GetPen(AppleTheme.BorderSubtle, 1f), bgPath);
     }
 
-    public static void DrawFooter(Graphics g, float s, int width, int height, Pen dividerPen, AppSettings settings, bool autostartEnabled)
+    public static void DrawFooter(Graphics g, float s, int width, int height, AppSettings settings, bool autostartEnabled)
     {
         int footerTop = height - (int)Math.Round(28 * s);
         int footerH = height - footerTop;
         int margin = (int)Math.Round(14 * s);
-        g.DrawLine(dividerPen, margin, footerTop, width - margin, footerTop);
+        g.DrawLine(AppleTheme.GetPen(AppleTheme.DividerRow, 1f), margin, footerTop, width - margin, footerTop);
 
         Font footerFont = AppleTheme.GetFont(9.8f, FontStyle.Regular, s);
         string unit = settings.UseFahrenheit ? "°F" : "°C";
@@ -392,6 +574,14 @@ internal static class TelemetryCardRenderer
         Size sz = TextRenderer.MeasureText(g, text, font, Size.Empty, TextFormatFlags.NoPadding);
         float w = Math.Min(maxWidth, sz.Width + 12 * s);
         float h = fixedHeight ?? sz.Height + 4 * s;
+        return DrawPillCore(g, s, text, font, color, x, y, w, h, tabular: false);
+    }
+
+    private static RectangleF DrawTabularPill(Graphics g, float s, string text, Font font, Color color, float x, float y, float w, float h) =>
+        DrawPillCore(g, s, text, font, color, x, y, w, h, tabular: true);
+
+    private static RectangleF DrawPillCore(Graphics g, float s, string text, Font font, Color color, float x, float y, float w, float h, bool tabular)
+    {
         var rect = new RectangleF(x, y, w, h);
         Color textColor = color == AppleTheme.AccentGreen
             ? AppleTheme.AccentGreenText
@@ -402,19 +592,72 @@ internal static class TelemetryCardRenderer
                     : color == AppleTheme.AccentBlue
                         ? AppleTheme.AccentBlueText
                         : color;
-        using var bg = new SolidBrush(Color.FromArgb(38, color));
-        using var pen = new Pen(Color.FromArgb(87, color), 1f);
         using var path = AppleTheme.RoundedRect(rect, 8f * s);
-        g.FillPath(bg, path);
-        g.DrawPath(pen, path);
-        TextRenderer.DrawText(
-            g,
-            text,
-            font,
-            new Rectangle((int)Math.Round(x), (int)Math.Round(y), Math.Max(4, (int)Math.Round(w)), Math.Max(4, (int)Math.Round(h))),
-            textColor,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+        g.FillPath(AppleTheme.GetBrush(Color.FromArgb(38, color)), path);
+        g.DrawPath(AppleTheme.GetPen(Color.FromArgb(87, color), 1f), path);
+
+        var textRect = new Rectangle((int)Math.Round(x), (int)Math.Round(y), Math.Max(4, (int)Math.Round(w)), Math.Max(4, (int)Math.Round(h)));
+        if (tabular)
+        {
+            int tw = MeasureTabularWidth(g, text, font);
+            int cx = textRect.X + Math.Max(0, (textRect.Width - tw) / 2);
+            DrawTabularText(g, text, font, new Rectangle(cx, textRect.Y, tw + 2, textRect.Height), textColor, alignRight: false);
+        }
+        else
+        {
+            TextRenderer.DrawText(
+                g,
+                text,
+                font,
+                textRect,
+                textColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+        }
         return rect;
+    }
+
+    public static int MeasureTabularWidth(Graphics g, string text, Font font)
+    {
+        if (string.IsNullOrEmpty(text)) return 0;
+        int digitW = TextRenderer.MeasureText(g, "0", font, Size.Empty, TextFormatFlags.NoPadding).Width;
+        int total = 0;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            total += char.IsAsciiDigit(c)
+                ? digitW
+                : TextRenderer.MeasureText(g, c.ToString(), font, Size.Empty, TextFormatFlags.NoPadding).Width;
+        }
+        return total;
+    }
+
+    public static void DrawTabularText(Graphics g, string text, Font font, Rectangle bounds, Color color, bool alignRight = false)
+    {
+        if (string.IsNullOrEmpty(text) || bounds.Width <= 0 || bounds.Height <= 0) return;
+
+        int digitW = TextRenderer.MeasureText(g, "0", font, Size.Empty, TextFormatFlags.NoPadding).Width;
+        int totalW = 0;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            totalW += char.IsAsciiDigit(c)
+                ? digitW
+                : TextRenderer.MeasureText(g, c.ToString(), font, Size.Empty, TextFormatFlags.NoPadding).Width;
+        }
+
+        int x = alignRight ? bounds.Right - totalW : bounds.X;
+        const TextFormatFlags flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            string ch = c.ToString();
+            int adv = char.IsAsciiDigit(c)
+                ? digitW
+                : TextRenderer.MeasureText(g, ch, font, Size.Empty, TextFormatFlags.NoPadding).Width;
+            TextRenderer.DrawText(g, ch, font, new Rectangle(x, bounds.Y, Math.Max(1, adv), bounds.Height), color, flags);
+            x += adv;
+        }
     }
 
     public static string CleanHardwareName(string name) =>

@@ -18,6 +18,9 @@ public static class AppleTheme
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SystemParametersInfo(uint uiAction, uint uiParam, out bool pvParam, uint fWinIni);
 
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmFlush();
+
     [DllImport("winmm.dll")]
     private static extern uint timeBeginPeriod(uint uPeriod);
 
@@ -25,19 +28,19 @@ public static class AppleTheme
     private static extern uint timeEndPeriod(uint uPeriod);
 
     private const uint SPI_GETCLIENTAREAANIMATION = 0x1042;
-    private static int _activeAnimations;
+    private static int _activeHighResTimers;
 
-    internal static void BeginHighResAnimation()
+    private static void BeginHighResFallback()
     {
-        if (Interlocked.Increment(ref _activeAnimations) == 1)
+        if (Interlocked.Increment(ref _activeHighResTimers) == 1)
         {
             try { timeBeginPeriod(1); } catch { }
         }
     }
 
-    internal static void EndHighResAnimation()
+    private static void EndHighResFallback()
     {
-        if (Interlocked.Decrement(ref _activeAnimations) == 0)
+        if (Interlocked.Decrement(ref _activeHighResTimers) == 0)
         {
             try { timeEndPeriod(1); } catch { }
         }
@@ -109,15 +112,26 @@ public static class AppleTheme
     });
 
     private static readonly ConcurrentDictionary<(int PxTenths, FontStyle Style), Font> FontCache = new();
+    private static readonly ConcurrentDictionary<int, SolidBrush> BrushCache = new();
+    private static readonly ConcurrentDictionary<(int Argb, int WidthTenths), Pen> PenCache = new();
 
     public static string FontFamilyName => ResolvedFontFamily.Value;
 
-    // Shared cached font instances for OnPaint; callers must not dispose returned Font objects.
+    // Shared cached GDI objects for OnPaint; callers must not dispose returned instances.
     public static Font GetFont(float basePx, FontStyle style, float scale)
     {
         int keyPx = Math.Max(10, (int)Math.Round(basePx * scale * 10f));
         return FontCache.GetOrAdd((keyPx, style), static k =>
             new Font(FontFamilyName, k.PxTenths / 10f, k.Style, GraphicsUnit.Pixel));
+    }
+
+    public static SolidBrush GetBrush(Color color) =>
+        BrushCache.GetOrAdd(color.ToArgb(), static argb => new SolidBrush(Color.FromArgb(argb)));
+
+    public static Pen GetPen(Color color, float width = 1f)
+    {
+        int wt = Math.Max(1, (int)Math.Round(width * 10f));
+        return PenCache.GetOrAdd((color.ToArgb(), wt), static k => new Pen(Color.FromArgb(k.Argb), k.WidthTenths / 10f));
     }
 
     public static Font CreateUiFont(float pt, FontStyle style = FontStyle.Regular) =>
@@ -157,6 +171,13 @@ public static class AppleTheme
         }
     }
 
+    public static double EaseOutCubic(double t)
+    {
+        double clamped = Math.Clamp(t, 0.0, 1.0);
+        double inv = 1.0 - clamped;
+        return 1.0 - inv * inv * inv;
+    }
+
     public static double EaseOutBack(double t, double overshoot = 0.55)
     {
         double clamped = Math.Clamp(t, 0.0, 1.0);
@@ -174,6 +195,166 @@ public static class AppleTheme
             (int)Math.Round(a.R + (b.R - a.R) * c),
             (int)Math.Round(a.G + (b.G - a.G) * c),
             (int)Math.Round(a.B + (b.B - a.B) * c));
+    }
+
+    public static bool HasActiveAnimations => Volatile.Read(ref _activeAnimCount) > 0;
+    public static event Action? AllAnimationsCompleted;
+
+    private static readonly object AnimLock = new();
+    private static readonly List<AnimSubscription> AnimSubs = [];
+    private static readonly ManualResetEventSlim AnimWake = new(false);
+    private static int _activeAnimCount;
+    private static Thread? _vsyncThread;
+
+    internal static IDisposable StartAnimation(Control target, Func<bool> onFrame)
+    {
+        var sub = new AnimSubscription(target, onFrame);
+        lock (AnimLock)
+        {
+            EnsureVsyncThreadLocked();
+            AnimSubs.Add(sub);
+            Volatile.Write(ref _activeAnimCount, AnimSubs.Count);
+            AnimWake.Set();
+        }
+        return sub;
+    }
+
+    private static void EnsureVsyncThreadLocked()
+    {
+        if (_vsyncThread is not null) return;
+        _vsyncThread = new Thread(VsyncLoop)
+        {
+            IsBackground = true,
+            Name = "WattMeter.VSync",
+            Priority = ThreadPriority.AboveNormal
+        };
+        _vsyncThread.Start();
+    }
+
+    private static void VsyncLoop()
+    {
+        bool usingFallback = false;
+        while (true)
+        {
+            AnimWake.Wait();
+
+            AnimSubscription[] snapshot;
+            lock (AnimLock)
+            {
+                if (AnimSubs.Count == 0)
+                {
+                    AnimWake.Reset();
+                    if (usingFallback)
+                    {
+                        EndHighResFallback();
+                        usingFallback = false;
+                    }
+                    continue;
+                }
+                snapshot = [.. AnimSubs];
+            }
+
+            int hr = -1;
+            try { hr = DwmFlush(); } catch { hr = -1; }
+            if (hr != 0)
+            {
+                if (!usingFallback)
+                {
+                    BeginHighResFallback();
+                    usingFallback = true;
+                }
+                Thread.Sleep(8);
+            }
+            else if (usingFallback)
+            {
+                EndHighResFallback();
+                usingFallback = false;
+            }
+
+            for (int i = 0; i < snapshot.Length; i++)
+                snapshot[i].DispatchTick();
+        }
+    }
+
+    private static void RemoveSubscription(AnimSubscription sub)
+    {
+        bool becameIdle = false;
+        lock (AnimLock)
+        {
+            if (AnimSubs.Remove(sub))
+            {
+                Volatile.Write(ref _activeAnimCount, AnimSubs.Count);
+                if (AnimSubs.Count == 0)
+                {
+                    AnimWake.Reset();
+                    becameIdle = true;
+                }
+            }
+        }
+
+        if (becameIdle)
+        {
+            AllAnimationsCompleted?.Invoke();
+        }
+    }
+
+    private sealed class AnimSubscription(Control target, Func<bool> onFrame) : IDisposable
+    {
+        private int _disposed;
+        private int _pending;
+
+        public void DispatchTick()
+        {
+            if (Volatile.Read(ref _disposed) != 0) return;
+            if (target.IsDisposed || !target.IsHandleCreated)
+            {
+                Dispose();
+                return;
+            }
+
+            if (Interlocked.Exchange(ref _pending, 1) != 0)
+                return;
+
+            try
+            {
+                target.BeginInvoke(RunFrameOnUi);
+            }
+            catch (ObjectDisposedException)
+            {
+                Interlocked.Exchange(ref _pending, 0);
+                Dispose();
+            }
+            catch (InvalidOperationException)
+            {
+                Interlocked.Exchange(ref _pending, 0);
+                Dispose();
+            }
+        }
+
+        private void RunFrameOnUi()
+        {
+            try
+            {
+                if (Volatile.Read(ref _disposed) != 0 || target.IsDisposed)
+                {
+                    Dispose();
+                    return;
+                }
+
+                if (!onFrame())
+                    Dispose();
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _pending, 0);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                RemoveSubscription(this);
+        }
     }
 
     public static ContextMenuStrip CreateDarkMenu() => new()

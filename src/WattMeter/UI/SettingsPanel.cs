@@ -1,16 +1,32 @@
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Runtime.InteropServices;
 
 namespace WattMeter;
 
 public sealed class SettingsPanel : Control
 {
+    [DllImport("user32.dll")]
+    private static extern IntPtr BeginDeferWindowPos(int nNumWindows);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr DeferWindowPos(IntPtr hWinPosInfo, IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EndDeferWindowPos(IntPtr hWinPosInfo);
+
+    private const uint SWP_NOZORDER = 0x0004;
+    private const uint SWP_NOACTIVATE = 0x0010;
+    private const uint SWP_NOCOPYBITS = 0x0100;
+
     private sealed record MetricChoice(TrayMetric Value, string Label, string? CustomSensorId = null)
     {
         public override string ToString() => Label;
     }
 
     private sealed record RowInfo(string Label, int Y, int Height, bool IsLastInCard, Control? PrimaryControl);
+    private sealed record SectionHeader(string Title, int Y);
 
     private static readonly MetricChoice[] MetricChoices =
     [
@@ -27,6 +43,20 @@ public sealed class SettingsPanel : Control
         new(TrayMetric.None, "Blank / Hide Line")
     ];
 
+    private static readonly TelemetrySnapshot SamplePreviewSnapshot = new()
+    {
+        CpuPowerW = 18.4,
+        CpuTempC = 64,
+        IgpuPowerW = 2.1,
+        IgpuTempC = 58,
+        TotalSystemPowerW = 28.5,
+        WallPowerW = 32.4,
+        WallPowerIsEstimated = true,
+        HasBattery = true,
+        BatteryChargePercent = 84,
+        BatteryPowerW = -18.0
+    };
+
     private readonly AppSettings _settings;
     private readonly bool _isElevated;
     private readonly Action _onSettingsChanged;
@@ -38,6 +68,8 @@ public sealed class SettingsPanel : Control
     private readonly AppleDropdown _bottomDrop;
     private readonly AppleToggleSwitch _hideUnitsToggle;
     private readonly AppleToggleSwitch _transparentToggle;
+    private readonly AppleToggleSwitch _condensedFontToggle;
+    private readonly AppleToggleSwitch _microBarToggle;
     private readonly AppleButton _manageSensorsBtn;
     private readonly AppleSegmentedControl _pollSeg;
     private readonly AppleSegmentedControl _unitSeg;
@@ -50,6 +82,12 @@ public sealed class SettingsPanel : Control
     private readonly OverlayScrollbar _scrollbar = new();
     private readonly List<(RectangleF Rect, int RowCount)> _cards = [];
     private readonly List<RowInfo> _rows = [];
+    private readonly List<SectionHeader> _headers = [];
+    private RectangleF _previewAreaRect;
+    private TelemetrySnapshot? _previewSnap;
+    private Bitmap? _previewDark;
+    private Bitmap? _previewLight;
+    private int _previewCacheKey;
     private bool _loading;
 
     public SettingsPanel(
@@ -84,6 +122,7 @@ public sealed class SettingsPanel : Control
         {
             if (_loading) return;
             _settings.HideTrayUnits = _hideUnitsToggle.Checked;
+            InvalidatePreview();
             SaveAndNotify();
         };
 
@@ -92,6 +131,25 @@ public sealed class SettingsPanel : Control
         {
             if (_loading) return;
             _settings.TransparentTrayIcon = _transparentToggle.Checked;
+            InvalidatePreview();
+            SaveAndNotify();
+        };
+
+        _condensedFontToggle = new AppleToggleSwitch { AccessibleName = "Condensed tray font" };
+        _condensedFontToggle.CheckedChanged += (_, _) =>
+        {
+            if (_loading) return;
+            _settings.CondensedTrayFont = _condensedFontToggle.Checked;
+            InvalidatePreview();
+            SaveAndNotify();
+        };
+
+        _microBarToggle = new AppleToggleSwitch { AccessibleName = "Single-value status bar in tray" };
+        _microBarToggle.CheckedChanged += (_, _) =>
+        {
+            if (_loading) return;
+            _settings.ShowTrayMicroBar = _microBarToggle.Checked;
+            InvalidatePreview();
             SaveAndNotify();
         };
 
@@ -118,6 +176,7 @@ public sealed class SettingsPanel : Control
         {
             if (_loading) return;
             _settings.UseFahrenheit = _unitSeg.SelectedIndex == 1;
+            InvalidatePreview();
             SaveAndNotify();
         };
 
@@ -173,6 +232,7 @@ public sealed class SettingsPanel : Control
 
         Controls.AddRange([
             _topDrop, _bottomDrop, _hideUnitsToggle, _transparentToggle,
+            _condensedFontToggle, _microBarToggle,
             _manageSensorsBtn, _pollSeg, _unitSeg, _smoothToggle,
             _autostartToggle, _efficiencyStepper, _autoRestToggle, _restStepper
         ]);
@@ -181,6 +241,47 @@ public sealed class SettingsPanel : Control
     }
 
     private float ScaleFactor => Math.Max(1.0f, DeviceDpi / 96f);
+
+    public void UpdatePreviewSnapshot(TelemetrySnapshot? snap)
+    {
+        _previewSnap = snap;
+        if (Visible)
+        {
+            EnsurePreviewBitmaps();
+            Invalidate();
+        }
+    }
+
+    private void InvalidatePreview()
+    {
+        _previewCacheKey = 0;
+        if (Visible)
+            EnsurePreviewBitmaps();
+    }
+
+    private void EnsurePreviewBitmaps()
+    {
+        TelemetrySnapshot snap = _previewSnap ?? SamplePreviewSnapshot;
+        int key = HashCode.Combine(
+            _settings.GetEffectiveTrayMetrics(),
+            _settings.HideTrayUnits,
+            _settings.TransparentTrayIcon,
+            _settings.CondensedTrayFont,
+            _settings.ShowTrayMicroBar,
+            _settings.UseFahrenheit,
+            snap.CpuTempC.HasValue ? (int)Math.Round(snap.CpuTempC.Value) : -1,
+            snap.TotalSystemPowerW.HasValue ? (int)Math.Round(snap.TotalSystemPowerW.Value) : -1);
+
+        if (_previewDark is not null && _previewLight is not null && key == _previewCacheKey)
+            return;
+
+        _previewDark?.Dispose();
+        _previewLight?.Dispose();
+        int sz = Math.Clamp((int)Math.Round(40 * ScaleFactor), 32, 64);
+        _previewDark = TrayIconRenderer.RenderPreviewBitmap(snap, _settings, sz, lightTaskbar: false);
+        _previewLight = TrayIconRenderer.RenderPreviewBitmap(snap, _settings, sz, lightTaskbar: true);
+        _previewCacheKey = key;
+    }
 
     public void RefreshFromSettings()
     {
@@ -196,6 +297,8 @@ public sealed class SettingsPanel : Control
 
             _hideUnitsToggle.Checked = _settings.HideTrayUnits;
             _transparentToggle.Checked = _settings.TransparentTrayIcon;
+            _condensedFontToggle.Checked = _settings.CondensedTrayFont;
+            _microBarToggle.Checked = _settings.ShowTrayMicroBar;
             _pollSeg.SelectedIndex = _settings.PollIntervalMs switch { 1000 => 0, 5000 => 2, _ => 1 };
             _unitSeg.SelectedIndex = _settings.UseFahrenheit ? 1 : 0;
             _smoothToggle.Checked = _settings.SmoothingEnabled;
@@ -209,6 +312,7 @@ public sealed class SettingsPanel : Control
             _loading = false;
         }
 
+        InvalidatePreview();
         LayoutRows();
         Invalidate();
     }
@@ -246,6 +350,7 @@ public sealed class SettingsPanel : Control
         if (_topDrop.SelectedItem is MetricChoice top && _bottomDrop.SelectedItem is MetricChoice bottom)
         {
             _settings.SetTrayMetrics(top.Value, bottom.Value, top.CustomSensorId, bottom.CustomSensorId);
+            InvalidatePreview();
             SaveAndNotify();
         }
     }
@@ -293,7 +398,7 @@ public sealed class SettingsPanel : Control
 
     private void SaveAndNotify()
     {
-        _settings.Save();
+        _settings.SaveDeferred();
         _onSettingsChanged();
     }
 
@@ -348,7 +453,9 @@ public sealed class SettingsPanel : Control
         if (Width <= 20) return;
 
         float s = ScaleFactor;
-        int rowH = (int)Math.Round(36 * s);
+        int rowH = (int)Math.Round(35 * s);
+        int hdrH = (int)Math.Round(22 * s);
+        int previewH = (int)Math.Round(56 * s);
         int cardGap = (int)Math.Round(8 * s);
         int padX = (int)Math.Round(14 * s);
         int cardPad = (int)Math.Round(12 * s);
@@ -364,7 +471,7 @@ public sealed class SettingsPanel : Control
         int manageW = (int)Math.Round(88 * s);
 
         int powerRows = _autoRestToggle.Checked ? 3 : 4;
-        _scrollbar.TotalHeight = (4 + 4 + powerRows) * rowH + cardGap * 2 + (int)Math.Round(4 * s);
+        _scrollbar.TotalHeight = hdrH * 3 + previewH + (6 + 4 + powerRows) * rowH + cardGap * 2 + (int)Math.Round(8 * s);
         _scrollbar.Clamp(Height);
 
         int cardW = Width - padX * 2 - (_scrollbar.MaxScrollY(Height) > 0 ? sbReserve : 0);
@@ -372,36 +479,48 @@ public sealed class SettingsPanel : Control
 
         _cards.Clear();
         _rows.Clear();
+        _headers.Clear();
+        var pendingBounds = new List<(Control Ctrl, Rectangle Bounds)>(14);
 
         int y = 0;
 
-        void AddCard(Action populate)
+        void AddCard(string sectionTitle, bool hasPreview, Action populate)
         {
-            int startY = y;
+            _headers.Add(new SectionHeader(sectionTitle, y));
+            y += hdrH;
+            int cardTop = y;
+            if (hasPreview)
+            {
+                _previewAreaRect = new RectangleF(padX, cardTop - _scrollbar.ScrollY, cardW, previewH);
+                y += previewH;
+            }
             int countBefore = _rows.Count;
             populate();
             int rowCount = _rows.Count - countBefore;
-            _cards.Add((new RectangleF(padX, startY - _scrollbar.ScrollY, cardW, rowCount * rowH), rowCount));
+            int totalCardH = (hasPreview ? previewH : 0) + rowCount * rowH;
+            _cards.Add((new RectangleF(padX, cardTop - _scrollbar.ScrollY, cardW, totalCardH), rowCount));
             y += cardGap;
         }
 
         void AddRow(string label, Control ctrl, int ctrlW, int ctrlHeight, bool isLast = false)
         {
             int cy = y - _scrollbar.ScrollY + (rowH - ctrlHeight) / 2;
-            ctrl.Bounds = new Rectangle(rightEdge - ctrlW, cy, ctrlW, ctrlHeight);
+            pendingBounds.Add((ctrl, new Rectangle(rightEdge - ctrlW, cy, ctrlW, ctrlHeight)));
             _rows.Add(new RowInfo(label, y, rowH, isLast, ctrl));
             y += rowH;
         }
 
-        AddCard(() =>
+        AddCard("TRAY ICON", hasPreview: true, () =>
         {
             AddRow("Top tray line", _topDrop, dropW, ctrlH);
             AddRow("Bottom tray line", _bottomDrop, dropW, ctrlH);
             AddRow("Hide tray units", _hideUnitsToggle, toggleW, toggleH);
-            AddRow("Transparent tray", _transparentToggle, toggleW, toggleH, isLast: true);
+            AddRow("Transparent tray", _transparentToggle, toggleW, toggleH);
+            AddRow("Condensed font", _condensedFontToggle, toggleW, toggleH);
+            AddRow("Single-value bar", _microBarToggle, toggleW, toggleH, isLast: true);
         });
 
-        AddCard(() =>
+        AddCard("TELEMETRY", hasPreview: false, () =>
         {
             AddRow("System sensors", _manageSensorsBtn, manageW, ctrlH);
             AddRow("Poll interval", _pollSeg, segPollW, ctrlH);
@@ -409,7 +528,7 @@ public sealed class SettingsPanel : Control
             AddRow("Smooth readings (EMA)", _smoothToggle, toggleW, toggleH, isLast: true);
         });
 
-        AddCard(() =>
+        AddCard("POWER & SYSTEM", hasPreview: false, () =>
         {
             AddRow("Start with Windows", _autostartToggle, toggleW, toggleH);
             AddRow("Adapter efficiency", _efficiencyStepper, stepperW, ctrlH);
@@ -419,6 +538,42 @@ public sealed class SettingsPanel : Control
             if (!autoRest)
                 AddRow("Base power", _restStepper, stepperW, ctrlH, isLast: true);
         });
+
+        ApplyBoundsBatched(pendingBounds);
+    }
+
+    private void ApplyBoundsBatched(List<(Control Ctrl, Rectangle Bounds)> pendingBounds)
+    {
+        if (pendingBounds.Count == 0) return;
+
+        if (IsHandleCreated && pendingBounds.All(p => p.Ctrl.IsHandleCreated))
+        {
+            IntPtr hdwp = BeginDeferWindowPos(pendingBounds.Count);
+            if (hdwp != IntPtr.Zero)
+            {
+                foreach (var (ctrl, b) in pendingBounds)
+                {
+                    if (hdwp == IntPtr.Zero) break;
+                    hdwp = DeferWindowPos(hdwp, ctrl.Handle, IntPtr.Zero, b.X, b.Y, b.Width, b.Height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+                }
+                if (hdwp != IntPtr.Zero)
+                {
+                    EndDeferWindowPos(hdwp);
+                    return;
+                }
+            }
+        }
+
+        SuspendLayout();
+        try
+        {
+            foreach (var (ctrl, b) in pendingBounds)
+                ctrl.Bounds = b;
+        }
+        finally
+        {
+            ResumeLayout(false);
+        }
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -427,25 +582,65 @@ public sealed class SettingsPanel : Control
         g.Clear(AppleTheme.BgWindow);
         if (Width <= 4 || Height <= 4) return;
 
+        EnsurePreviewBitmaps();
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
         float s = ScaleFactor;
         float radius = 12f * s;
-        using var cardBrush = new SolidBrush(AppleTheme.BgCard);
-        using var borderPen = new Pen(AppleTheme.BorderSubtle, 1f);
-        using var divPen = new Pen(AppleTheme.DividerRow, 1f);
+        int padX = (int)Math.Round(14 * s);
+        int cardPad = (int)Math.Round(12 * s);
+
+        Font hdrFont = AppleTheme.GetFont(9.5f, FontStyle.Bold, s);
+        foreach (var hdr in _headers)
+        {
+            int hy = hdr.Y - _scrollbar.ScrollY;
+            if (hy + (int)Math.Round(22 * s) < 0 || hy > Height) continue;
+            TextRenderer.DrawText(
+                g,
+                hdr.Title,
+                hdrFont,
+                new Rectangle(padX + (int)Math.Round(4 * s), hy + (int)Math.Round(4 * s), Width - padX * 2, (int)Math.Round(18 * s)),
+                AppleTheme.TextTertiary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+        }
 
         foreach (var (rect, _) in _cards)
         {
             if (rect.Bottom < 0 || rect.Top > Height) continue;
             using var path = AppleTheme.RoundedRect(rect, radius);
-            g.FillPath(cardBrush, path);
-            g.DrawPath(borderPen, path);
+            g.FillPath(AppleTheme.GetBrush(AppleTheme.BgCard), path);
+            g.DrawPath(AppleTheme.GetPen(AppleTheme.BorderSubtle, 1f), path);
         }
 
-        int padX = (int)Math.Round(14 * s);
-        int cardPad = (int)Math.Round(12 * s);
+        // 3x Live Tray Icon Preview strip inside TRAY ICON card
+        if (_previewAreaRect.Bottom >= 0 && _previewAreaRect.Top <= Height && _previewDark is not null && _previewLight is not null)
+        {
+            int px = (int)Math.Round(_previewAreaRect.X + cardPad);
+            int py = (int)Math.Round(_previewAreaRect.Y);
+            int ph = (int)Math.Round(_previewAreaRect.Height);
+
+            Font labelFontPreview = AppleTheme.GetFont(10.5f, FontStyle.Regular, s);
+            TextRenderer.DrawText(
+                g,
+                "Live preview",
+                labelFontPreview,
+                new Rectangle(px, py, (int)Math.Round(90 * s), ph),
+                AppleTheme.TextMuted,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+
+            int tileH = (int)Math.Round(40 * s);
+            int tileW = (int)Math.Round(56 * s);
+            int tileGap = (int)Math.Round(8 * s);
+            int tileY = py + (ph - tileH) / 2;
+            int rightEdge = (int)Math.Round(_previewAreaRect.Right - cardPad);
+
+            DrawPreviewTile(g, s, new RectangleF(rightEdge - tileW, tileY, tileW, tileH), Color.FromArgb(0xE6, 0xE8, 0xEC), Color.FromArgb(40, 0, 0, 0), _previewLight, "Light");
+            DrawPreviewTile(g, s, new RectangleF(rightEdge - tileW * 2 - tileGap, tileY, tileW, tileH), Color.FromArgb(0x18, 0x18, 0x1C), AppleTheme.BorderStrong, _previewDark, "Dark");
+
+            g.DrawLine(AppleTheme.GetPen(AppleTheme.DividerRow, 1f), px, _previewAreaRect.Bottom - 1, rightEdge, _previewAreaRect.Bottom - 1);
+        }
+
         Font labelFont = AppleTheme.GetFont(11.5f, FontStyle.Regular, s);
         Font metaFont = AppleTheme.GetFont(10.5f, FontStyle.Regular, s);
 
@@ -457,7 +652,7 @@ public sealed class SettingsPanel : Control
             if (!row.IsLastInCard && _cards.Count > 0)
             {
                 float cardRight = _cards[0].Rect.Right - cardPad;
-                g.DrawLine(divPen, padX + cardPad, sy + row.Height - 1, cardRight, sy + row.Height - 1);
+                g.DrawLine(AppleTheme.GetPen(AppleTheme.DividerRow, 1f), padX + cardPad, sy + row.Height - 1, cardRight, sy + row.Height - 1);
             }
 
             int ctrlLeft = row.PrimaryControl?.Left ?? (Width - padX - cardPad);
@@ -486,5 +681,30 @@ public sealed class SettingsPanel : Control
         }
 
         _scrollbar.Paint(g, Width, Height, s);
+    }
+
+    private static void DrawPreviewTile(Graphics g, float s, RectangleF rect, Color bg, Color border, Bitmap iconBmp, string caption)
+    {
+        using var path = AppleTheme.RoundedRect(rect, 8f * s);
+        g.FillPath(AppleTheme.GetBrush(bg), path);
+        g.DrawPath(AppleTheme.GetPen(border, 1f), path);
+
+        float iconSz = Math.Min(rect.Height - 6 * s, rect.Width - 10 * s);
+        float ix = rect.X + (rect.Width - iconSz) / 2f;
+        float iy = rect.Y + (rect.Height - iconSz) / 2f;
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        g.DrawImage(iconBmp, ix, iy, iconSz, iconSz);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _previewDark?.Dispose();
+            _previewDark = null;
+            _previewLight?.Dispose();
+            _previewLight = null;
+        }
+        base.Dispose(disposing);
     }
 }

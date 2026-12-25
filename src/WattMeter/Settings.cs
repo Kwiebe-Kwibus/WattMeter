@@ -56,6 +56,8 @@ public sealed class AppSettings
 
     public bool HideTrayUnits { get; set; } = false;
     public bool TransparentTrayIcon { get; set; } = true;
+    public bool CondensedTrayFont { get; set; } = false;
+    public bool ShowTrayMicroBar { get; set; } = false;
     public int ActiveFlyoutTab { get; set; } = 0;
 
     public string? TrayTopCustomSensorId { get; set; } = null;
@@ -199,21 +201,96 @@ public sealed class AppSettings
 
     public void Save() => SaveTo(SettingsPath);
 
-    internal void SaveTo(string path)
+    private static readonly object SaveLock = new();
+    private static readonly Dictionary<string, string> PendingSaves = new(StringComparer.OrdinalIgnoreCase);
+    private static CancellationTokenSource? _pendingSaveCts;
+
+    public void SaveDeferred() => SaveDeferredTo(SettingsPath);
+
+    internal void SaveDeferredTo(string path)
     {
-        string tmp = $"{path}.tmp.{Environment.ProcessId}";
+        string json;
         try
         {
             Normalize();
-            string? dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir))
-                Directory.CreateDirectory(dir);
-            File.WriteAllText(tmp, JsonSerializer.Serialize(this, JsonOptions));
-            File.Move(tmp, path, overwrite: true);
+            json = JsonSerializer.Serialize(this, JsonOptions);
+        }
+        catch
+        {
+            return;
+        }
+
+        CancellationTokenSource cts;
+        lock (SaveLock)
+        {
+            PendingSaves[path] = json;
+            _pendingSaveCts?.Cancel();
+            _pendingSaveCts?.Dispose();
+            _pendingSaveCts = new CancellationTokenSource();
+            cts = _pendingSaveCts;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(250, cts.Token).ConfigureAwait(false);
+                FlushPendingSaves();
+            }
+            catch (OperationCanceledException) { }
+            catch { }
+        });
+    }
+
+    public static void FlushPendingSaves()
+    {
+        List<KeyValuePair<string, string>> batch;
+        lock (SaveLock)
+        {
+            if (PendingSaves.Count == 0) return;
+            batch = [.. PendingSaves];
+            PendingSaves.Clear();
+            _pendingSaveCts?.Cancel();
+            _pendingSaveCts?.Dispose();
+            _pendingSaveCts = null;
+        }
+
+        foreach (var (path, json) in batch)
+            WriteJsonAtomic(path, json);
+    }
+
+    internal void SaveTo(string path)
+    {
+        try
+        {
+            Normalize();
+            string json = JsonSerializer.Serialize(this, JsonOptions);
+            lock (SaveLock)
+            {
+                PendingSaves.Remove(path);
+            }
+            WriteJsonAtomic(path, json);
         }
         catch
         {
             // Non-fatal if %AppData% is temporarily read-only.
+        }
+    }
+
+    private static void WriteJsonAtomic(string path, string json)
+    {
+        string tmp = $"{path}.tmp.{Environment.ProcessId}";
+        try
+        {
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+            File.WriteAllText(tmp, json);
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            // Non-fatal if target path is temporarily read-only.
         }
         finally
         {

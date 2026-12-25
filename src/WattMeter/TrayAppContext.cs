@@ -42,11 +42,13 @@ public sealed class TrayAppContext : ApplicationContext
         ["dgpuW"] = new MetricHistory(),
         ["dgpuC"] = new MetricHistory(),
         ["battW"] = new MetricHistory(),
-        ["wallW"] = new MetricHistory()
+        ["wallW"] = new MetricHistory(),
+        ["sysW"] = new MetricHistory()
     };
 
     private readonly Dictionary<string, EmaSmoother> _customSmoothers = new(StringComparer.Ordinal);
 
+    private int _iconRenderGeneration;
     private Font? _openMenuFont;
     private ToolStripMenuItem _autostartItem = null!;
     private ToolStripMenuItem _smoothingItem = null!;
@@ -243,6 +245,7 @@ public sealed class TrayAppContext : ApplicationContext
         _histories["dgpuC"].Add(now, snap.DgpuTempC);
         _histories["battW"].Add(now, snap.BatteryPowerW);
         _histories["wallW"].Add(now, snap.WallPowerW);
+        _histories["sysW"].Add(now, snap.TotalSystemPowerW ?? (snap.BatteryPowerW is < 0 ? Math.Abs(snap.BatteryPowerW.Value) : null));
         for (int i = 0; i < smoothedCustom.Length; i++)
         {
             CustomSensorReading cs = smoothedCustom[i];
@@ -255,10 +258,32 @@ public sealed class TrayAppContext : ApplicationContext
             hist.Add(now, cs.Value);
         }
 
-        Icon nextIcon = _iconRenderer.Render(snap, _settings, out Icon? previousIcon);
-        if (!ReferenceEquals(_notifyIcon.Icon, nextIcon))
-            _notifyIcon.Icon = nextIcon;
-        previousIcon?.Dispose();
+        if (_iconRenderer.TryCreateRenderKey(snap, _settings, out TrayIconRenderer.RenderKey renderKey))
+        {
+            int gen = ++_iconRenderGeneration;
+            _ = Task.Run(() =>
+            {
+                byte[] icoBytes;
+                try
+                {
+                    icoBytes = TrayIconRenderer.BuildMultiSizeIconBytes(renderKey);
+                }
+                catch
+                {
+                    return;
+                }
+
+                PostToUi(() =>
+                {
+                    if (gen != _iconRenderGeneration || _signalCts.IsCancellationRequested)
+                        return;
+                    Icon nextIcon = _iconRenderer.CommitIconBytes(renderKey, icoBytes, out Icon? previousIcon);
+                    if (!ReferenceEquals(_notifyIcon.Icon, nextIcon))
+                        _notifyIcon.Icon = nextIcon;
+                    previousIcon?.Dispose();
+                });
+            });
+        }
 
         string tooltip = BuildTooltip(snap);
         if (tooltip != _lastTooltip)
@@ -339,7 +364,7 @@ public sealed class TrayAppContext : ApplicationContext
         {
             _settings.SmoothingEnabled = !_settings.SmoothingEnabled;
             _smoothingItem.Checked = _settings.SmoothingEnabled;
-            _settings.Save();
+            _settings.SaveDeferred();
             RefreshDisplayFromLastSnapshot();
         };
         menu.Items.Add(_smoothingItem);
@@ -351,13 +376,13 @@ public sealed class TrayAppContext : ApplicationContext
         _cItem.Click += (_, _) =>
         {
             _settings.UseFahrenheit = false;
-            _settings.Save();
+            _settings.SaveDeferred();
             RefreshDisplayFromLastSnapshot();
         };
         _fItem.Click += (_, _) =>
         {
             _settings.UseFahrenheit = true;
-            _settings.Save();
+            _settings.SaveDeferred();
             RefreshDisplayFromLastSnapshot();
         };
         unitMenu.DropDownItems.Add(_cItem);
@@ -413,7 +438,7 @@ public sealed class TrayAppContext : ApplicationContext
         item.Click += (_, _) =>
         {
             _settings.SetTrayPreset(mode);
-            _settings.Save();
+            _settings.SaveDeferred();
             RefreshDisplayFromLastSnapshot();
         };
         parent.DropDownItems.Add(item);
@@ -426,7 +451,7 @@ public sealed class TrayAppContext : ApplicationContext
         {
             _settings.PollIntervalMs = intervalMs;
             _pollIntervalMs = intervalMs;
-            _settings.Save();
+            _settings.SaveDeferred();
             TriggerImmediatePoll();
         };
         parent.DropDownItems.Add(item);
@@ -526,6 +551,7 @@ public sealed class TrayAppContext : ApplicationContext
     protected override void ExitThreadCore()
     {
         _signalCts.Cancel();
+        AppSettings.FlushPendingSaves();
         try { if (_pollWake.CurrentCount == 0) _pollWake.Release(); } catch { }
         try { _pollTask.Wait(1500); } catch { }
         _notifyIcon.Visible = false;

@@ -1,20 +1,60 @@
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Runtime.InteropServices;
 
 namespace WattMeter;
 
 public sealed class SensorPickerPanel : Control
 {
+    private sealed record CategoryChip(string Label, string? SensorType);
+
+    private static readonly CategoryChip[] Chips =
+    [
+        new("All", null),
+        new("Power", "Power"),
+        new("Temp", "Temperature"),
+        new("Load", "Load"),
+        new("Fan", "Fan"),
+        new("Clock", "Clock")
+    ];
+
+    private sealed class WheelForwardTextBox : TextBox
+    {
+        private const int WM_MOUSEWHEEL = 0x020A;
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        public Control? WheelTarget { get; set; }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_MOUSEWHEEL && WheelTarget is { IsHandleCreated: true } target)
+            {
+                Rectangle screenRect = target.RectangleToScreen(target.ClientRectangle);
+                if (screenRect.Contains(Cursor.Position))
+                {
+                    SendMessage(target.Handle, WM_MOUSEWHEEL, m.WParam, m.LParam);
+                    return;
+                }
+            }
+            base.WndProc(ref m);
+        }
+    }
+
     private readonly AppSettings _settings;
     private readonly Func<IReadOnlyList<DiscoveredSensorInfo>> _discover;
     private readonly Action _onPinnedChanged;
     private readonly Panel _searchWrap;
     private readonly Font _filterBoxFont;
-    private readonly TextBox _filterBox;
+    private readonly WheelForwardTextBox _filterBox;
     private readonly AppleButton _rescanBtn;
     private readonly Panel _listWrap;
     private readonly SensorListControl _listControl;
     private readonly Dictionary<string, CustomSensorConfig> _selected = new(StringComparer.Ordinal);
+    private readonly List<RectangleF> _chipRects = [];
+    private int _selectedChipIndex;
+    private int _hoveredChipIndex = -1;
     private IReadOnlyList<DiscoveredSensorInfo> _allSensors = [];
     private int _scanGeneration;
     private bool _isScanning;
@@ -40,12 +80,11 @@ public sealed class SensorPickerPanel : Control
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             float s = ScaleFactor;
             using var path = AppleTheme.RoundedRect(new RectangleF(0.5f, 0.5f, _searchWrap.Width - 1.5f, _searchWrap.Height - 1.5f), 8f * s);
-            using var pen = new Pen(AppleTheme.BorderInput, 1f);
-            e.Graphics.DrawPath(pen, path);
+            e.Graphics.DrawPath(AppleTheme.GetPen(AppleTheme.BorderInput, 1f), path);
         };
 
         _filterBoxFont = AppleTheme.CreateUiFont(9.5f);
-        _filterBox = new TextBox
+        _filterBox = new WheelForwardTextBox
         {
             BackColor = AppleTheme.BgInput,
             ForeColor = AppleTheme.TextPrimary,
@@ -75,8 +114,7 @@ public sealed class SensorPickerPanel : Control
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             float s = ScaleFactor;
             using var path = AppleTheme.RoundedRect(new RectangleF(0.5f, 0.5f, _listWrap.Width - 1.5f, _listWrap.Height - 1.5f), 10f * s);
-            using var pen = new Pen(AppleTheme.BorderSubtle, 1f);
-            e.Graphics.DrawPath(pen, path);
+            e.Graphics.DrawPath(AppleTheme.GetPen(AppleTheme.BorderSubtle, 1f), path);
         };
 
         _listControl = new SensorListControl(_selected, () => _settings.UseFahrenheit, OnSelectionChanged)
@@ -84,10 +122,21 @@ public sealed class SensorPickerPanel : Control
             Dock = DockStyle.Fill,
             AccessibleName = "System sensors list"
         };
+        _filterBox.WheelTarget = _listControl;
         _listWrap.Controls.Add(_listControl);
 
         Controls.AddRange([_searchWrap, _rescanBtn, _listWrap]);
-        MouseDown += (_, _) => _listControl.Focus();
+        MouseMove += OnPanelMouseMove;
+        MouseLeave += (_, _) =>
+        {
+            if (_hoveredChipIndex != -1)
+            {
+                _hoveredChipIndex = -1;
+                Cursor = Cursors.Default;
+                InvalidateChipsRow();
+            }
+        };
+        MouseDown += OnPanelMouseDown;
     }
 
     private float ScaleFactor => Math.Max(1.0f, DeviceDpi / 96f);
@@ -143,6 +192,7 @@ public sealed class SensorPickerPanel : Control
         float s = ScaleFactor;
         int padX = (int)Math.Round(14 * s);
         int topH = (int)Math.Round(30 * s);
+        int chipsH = (int)Math.Round(24 * s);
         int rescanW = (int)Math.Round(66 * s);
         int gap = (int)Math.Round(8 * s);
         int statusH = (int)Math.Round(22 * s);
@@ -154,18 +204,82 @@ public sealed class SensorPickerPanel : Control
         int tbPadX = (int)Math.Round(10 * s);
         _filterBox.Bounds = new Rectangle(tbPadX, Math.Max(2, (topH - tbH) / 2), Math.Max(20, _searchWrap.Width - tbPadX * 2), tbH);
 
-        int listTop = topH + (int)Math.Round(8 * s);
+        ComputeChipLayout(s, padX, topH + (int)Math.Round(7 * s), chipsH);
+
+        int listTop = topH + (int)Math.Round(7 * s) + chipsH + (int)Math.Round(7 * s);
         _listWrap.Bounds = new Rectangle(padX, listTop, Width - padX * 2, Math.Max(40, Height - listTop - statusH));
         Invalidate();
+    }
+
+    private void ComputeChipLayout(float s, int startX, int y, int height)
+    {
+        _chipRects.Clear();
+        Font chipFont = AppleTheme.GetFont(10f, FontStyle.Bold, s);
+        float x = startX;
+        float gap = 6f * s;
+        float maxRight = Width - startX;
+
+        for (int i = 0; i < Chips.Length; i++)
+        {
+            int textW = TextRenderer.MeasureText(Chips[i].Label, chipFont, Size.Empty, TextFormatFlags.NoPadding).Width;
+            float w = textW + 18f * s;
+            if (x + w > maxRight && i > 0) break;
+            _chipRects.Add(new RectangleF(x, y, w, height));
+            x += w + gap;
+        }
+    }
+
+    private void OnPanelMouseMove(object? sender, MouseEventArgs e)
+    {
+        int hovered = -1;
+        for (int i = 0; i < _chipRects.Count; i++)
+        {
+            if (_chipRects[i].Contains(e.Location))
+            {
+                hovered = i;
+                break;
+            }
+        }
+        if (hovered != _hoveredChipIndex)
+        {
+            _hoveredChipIndex = hovered;
+            Cursor = hovered != -1 ? Cursors.Hand : Cursors.Default;
+            InvalidateChipsRow();
+        }
+    }
+
+    private void OnPanelMouseDown(object? sender, MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Left)
+        {
+            for (int i = 0; i < _chipRects.Count; i++)
+            {
+                if (!_chipRects[i].Contains(e.Location)) continue;
+                if (_selectedChipIndex != i)
+                {
+                    _selectedChipIndex = i;
+                    InvalidateChipsRow();
+                    PopulateList();
+                }
+                return;
+            }
+        }
+        _listControl.Focus();
     }
 
     private void PopulateList()
     {
         string filter = _filterBox.Text.Trim();
+        string? chipType = _selectedChipIndex >= 0 && _selectedChipIndex < Chips.Length
+            ? Chips[_selectedChipIndex].SensorType
+            : null;
         var filtered = new List<DiscoveredSensorInfo>(_allSensors.Count);
 
         foreach (var s in _allSensors)
         {
+            if (chipType is not null && !s.SensorType.Equals(chipType, StringComparison.OrdinalIgnoreCase))
+                continue;
+
             if (!string.IsNullOrEmpty(filter) &&
                 !s.Label.Contains(filter, StringComparison.OrdinalIgnoreCase) &&
                 !s.HardwareName.Contains(filter, StringComparison.OrdinalIgnoreCase) &&
@@ -176,8 +290,17 @@ public sealed class SensorPickerPanel : Control
             filtered.Add(s);
         }
 
-        _listControl.SetItems(filtered, !string.IsNullOrEmpty(filter));
+        _listControl.SetItems(filtered, !string.IsNullOrEmpty(filter) || chipType is not null);
         InvalidateStatusBar();
+    }
+
+    private void InvalidateChipsRow()
+    {
+        if (Width <= 0 || Height <= 0) return;
+        float s = ScaleFactor;
+        int y = (int)Math.Round(34 * s);
+        int h = (int)Math.Round(32 * s);
+        Invalidate(new Rectangle(0, y, Width, h));
     }
 
     private void InvalidateStatusBar()
@@ -190,7 +313,7 @@ public sealed class SensorPickerPanel : Control
     private void OnSelectionChanged()
     {
         _settings.SetPinnedSensors(_selected.Values);
-        _settings.Save();
+        _settings.SaveDeferred();
         _onPinnedChanged();
         InvalidateStatusBar();
     }
@@ -200,8 +323,42 @@ public sealed class SensorPickerPanel : Control
         base.OnPaint(e);
         if (Width <= 10 || Height <= 10) return;
 
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
         float s = ScaleFactor;
         int padX = (int)Math.Round(14 * s);
+
+        Font chipActiveFont = AppleTheme.GetFont(10f, FontStyle.Bold, s);
+        Font chipFont = AppleTheme.GetFont(10f, FontStyle.Regular, s);
+        for (int i = 0; i < _chipRects.Count; i++)
+        {
+            RectangleF r = _chipRects[i];
+            bool active = i == _selectedChipIndex;
+            bool hovered = i == _hoveredChipIndex;
+            Color bg = active
+                ? AppleTheme.AccentBlueTint
+                : (hovered ? AppleTheme.BgElevated : AppleTheme.BgCard);
+            Color border = active
+                ? AppleTheme.AccentBlue
+                : (hovered ? AppleTheme.BorderStrong : AppleTheme.BorderSubtle);
+            Color fg = active
+                ? AppleTheme.AccentBlueText
+                : (hovered ? AppleTheme.TextPrimary : AppleTheme.TextMuted);
+
+            using var path = AppleTheme.RoundedRect(r, r.Height / 2f);
+            g.FillPath(AppleTheme.GetBrush(bg), path);
+            g.DrawPath(AppleTheme.GetPen(border, 1f), path);
+            TextRenderer.DrawText(
+                g,
+                Chips[i].Label,
+                active ? chipActiveFont : chipFont,
+                new Rectangle((int)Math.Round(r.X), (int)Math.Round(r.Y), (int)Math.Round(r.Width), (int)Math.Round(r.Height)),
+                fg,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+        }
+
         int statusH = (int)Math.Round(22 * s);
         string status = _isScanning
             ? "Scanning hardware sensors..."
@@ -209,7 +366,7 @@ public sealed class SensorPickerPanel : Control
         Font font = AppleTheme.GetFont(10f, FontStyle.Regular, s);
         var rect = new Rectangle(padX, Height - statusH, Width - padX * 2, statusH);
         TextRenderer.DrawText(
-            e.Graphics,
+            g,
             status,
             font,
             rect,
@@ -521,12 +678,12 @@ public sealed class SensorPickerPanel : Control
             Font titleFont = AppleTheme.GetFont(12f, FontStyle.Bold, scale);
             Font subFont = AppleTheme.GetFont(10f, FontStyle.Regular, scale);
             Font valFont = AppleTheme.GetFont(11.5f, FontStyle.Bold, scale);
-            using var hdrBgBrush = new SolidBrush(AppleTheme.BgCard);
-            using var hdrHoverBrush = new SolidBrush(AppleTheme.BgCardHover);
-            using var divPen = new Pen(AppleTheme.DividerRow, 1f);
-            using var boxPen = new Pen(AppleTheme.BorderStrong, Math.Max(1f, 1.5f * scale));
-            using var accentBrush = new SolidBrush(AppleTheme.AccentBlue);
-            using var checkPen = new Pen(Color.White, Math.Max(1.5f, 2f * scale));
+            Brush hdrBgBrush = AppleTheme.GetBrush(AppleTheme.BgCard);
+            Brush hdrHoverBrush = AppleTheme.GetBrush(AppleTheme.BgCardHover);
+            Pen divPen = AppleTheme.GetPen(AppleTheme.DividerRow, 1f);
+            Pen boxPen = AppleTheme.GetPen(AppleTheme.BorderStrong, Math.Max(1f, 1.5f * scale));
+            Brush accentBrush = AppleTheme.GetBrush(AppleTheme.AccentBlue);
+            Pen checkPen = AppleTheme.GetPen(Color.White, Math.Max(1.5f, 2f * scale));
 
             int padX = (int)Math.Round(10 * scale);
             int boxSize = (int)Math.Round(16 * scale);
@@ -584,10 +741,7 @@ public sealed class SensorPickerPanel : Control
                     : (isHovered ? AppleTheme.HoverRow : AppleTheme.BgSurface);
 
                 if (bg != AppleTheme.BgSurface)
-                {
-                    using var bgBrush = new SolidBrush(bg);
-                    g.FillRectangle(bgBrush, rowRect);
-                }
+                    g.FillRectangle(AppleTheme.GetBrush(bg), rowRect);
 
                 g.DrawLine(divPen, padX, rowRect.Bottom - 1, contentW - padX, rowRect.Bottom - 1);
 

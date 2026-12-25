@@ -16,16 +16,21 @@ public sealed class FlyoutForm : Form
     [DllImport("shcore.dll")]
     private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 
+    private readonly record struct SparkHitTarget(RectangleF Rect);
+    private readonly record struct RemoveHitTarget(RectangleF Rect, string SensorId);
+
     private TelemetrySnapshot? _snap;
     private AppSettings _settings;
     private Dictionary<string, MetricHistory> _histories = [];
     private readonly Action _onResetStats;
     private readonly Func<bool> _onRestartAsAdmin;
+    private readonly Action _onSettingsChangedCallback;
     private DateTime _lastDeactivatedUtc = DateTime.MinValue;
     private bool _autostartCached;
 
     private readonly ToolTip _toolTip = new();
     private readonly AppleButton _resetBtn;
+    private readonly AppleButton _addSensorBtn;
     private readonly AppleButton _closeBtn;
     private readonly AppleButton _backBtn;
     private readonly AppleButton _elevateBtn;
@@ -34,25 +39,44 @@ public sealed class FlyoutForm : Form
     private readonly SettingsPanel _settingsPanel;
     private readonly SensorPickerPanel _sensorPickerPanel;
     private readonly List<RectangleF> _cardRects = [];
+    private readonly List<SparkHitTarget> _sparkTargets = [];
+    private readonly List<RemoveHitTarget> _removeTargets = [];
     private int _hoveredCardIndex = -1;
+    private int _hoveredSparkIndex = -1;
+    private float _hoveredSparkRelX;
+    private int _hoveredRemoveIndex = -1;
     private int _activeTab; // 0 = Power, 1 = Sensors, 2 = Settings
     private bool _inSensorPicker;
     private int _pickerReturnTab = 2;
     private int _suppressDeactivateCount;
     private int _sensorsScrollOffset;
+    private bool _pendingRepaintAfterAnim;
     private RectangleF _badgeRect;
     private string _badgeTooltip = "";
     private RectangleF _wallBarRect;
     private string _wallBarTooltip = "";
 
-    private readonly Pen _borderPen = new(AppleTheme.BorderStrong, 1f);
-    private readonly Pen _dividerPen = new(AppleTheme.DividerRow, 1f);
-    private readonly SolidBrush _mutedBrush = new(AppleTheme.TextMuted);
+    private IDisposable? _openAnimHandle;
+    private long _openAnimStartTs;
+    private int _openAnimTargetTop;
+    private int _openAnimOffsetPx;
+
+    private static readonly double TargetOpacity = 0.97;
 
     public static string AppVersion =>
         typeof(FlyoutForm).Assembly.GetName().Version is Version v
             ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}"
             : "0.9.0";
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            CreateParams cp = base.CreateParams;
+            cp.ClassStyle |= 0x00020000; // CS_DROPSHADOW
+            return cp;
+        }
+    }
 
     public FlyoutForm(
         AppSettings settings,
@@ -83,7 +107,9 @@ public sealed class FlyoutForm : Form
             _onResetStats();
             Invalidate();
         });
-        _closeBtn = CreateHeaderButton("✕", "Close WattMeter flyout (Esc)", 1, AppleButtonVariant.Ghost, Hide);
+        _addSensorBtn = CreateHeaderButton("+ Add", "Add or manage system sensors", 0, AppleButtonVariant.Default, () => OpenSensorPicker(returnTab: 1));
+        _addSensorBtn.Visible = false;
+        _closeBtn = CreateHeaderButton("✕", "Close WattMeter flyout (Esc)", 1, AppleButtonVariant.Ghost, HideFlyout);
         _backBtn = CreateHeaderButton("‹ Back", "Return from System Sensors", 0, AppleButtonVariant.Default, CloseSensorPicker);
         _backBtn.Visible = false;
         _elevateBtn = CreateHeaderButton("Restart as Admin", "Run elevated for CPU & GPU hardware sensors", 2, AppleButtonVariant.Default, () => _onRestartAsAdmin());
@@ -102,7 +128,7 @@ public sealed class FlyoutForm : Form
         _pickSensorsBtn = CreateHeaderButton("Pick Sensors", "Choose system sensors to track", 4, AppleButtonVariant.Primary, () => OpenSensorPicker(returnTab: 1));
         _pickSensorsBtn.Visible = false;
 
-        Action settingsChangedCallback = () =>
+        _onSettingsChangedCallback = () =>
         {
             _autostartCached = StartupManager.GetCachedAutostartEnabled();
             onSettingsChanged?.Invoke();
@@ -113,7 +139,7 @@ public sealed class FlyoutForm : Form
         _settingsPanel = new SettingsPanel(
             _settings,
             isElevated,
-            settingsChangedCallback,
+            _onSettingsChangedCallback,
             () => OpenSensorPicker(returnTab: 2),
             _onRestartAsAdmin,
             suppress =>
@@ -128,17 +154,19 @@ public sealed class FlyoutForm : Form
         _sensorPickerPanel = new SensorPickerPanel(
             _settings,
             discoverSensors ?? (() => []),
-            settingsChangedCallback)
+            _onSettingsChangedCallback)
         {
             Visible = false
         };
 
-        Controls.AddRange([_resetBtn, _closeBtn, _backBtn, _elevateBtn, _tabControl, _pickSensorsBtn, _settingsPanel, _sensorPickerPanel]);
+        Controls.AddRange([_resetBtn, _addSensorBtn, _closeBtn, _backBtn, _elevateBtn, _tabControl, _pickSensorsBtn, _settingsPanel, _sensorPickerPanel]);
 
         float s = ScaleFactor;
         Width = (int)Math.Round(396 * s);
-        Height = (int)Math.Round(390 * s);
+        Height = (int)Math.Round(480 * s);
         LayoutControls(s);
+
+        AppleTheme.AllAnimationsCompleted += OnAllAnimationsCompleted;
 
         DpiChanged += (_, _) =>
         {
@@ -149,10 +177,20 @@ public sealed class FlyoutForm : Form
         {
             if (_suppressDeactivateCount > 0) return;
             _lastDeactivatedUtc = DateTime.UtcNow;
-            Hide();
+            HideFlyout();
         };
         MouseMove += OnFormMouseMove;
-        MouseLeave += (_, _) => { if (_hoveredCardIndex != -1) { _hoveredCardIndex = -1; Invalidate(); } };
+        MouseDown += OnFormMouseDown;
+        MouseLeave += (_, _) =>
+        {
+            if (_hoveredCardIndex != -1 || _hoveredSparkIndex != -1 || _hoveredRemoveIndex != -1)
+            {
+                _hoveredCardIndex = -1;
+                _hoveredSparkIndex = -1;
+                _hoveredRemoveIndex = -1;
+                Invalidate();
+            }
+        };
         MouseWheel += OnFormMouseWheel;
         KeyPreview = true;
         KeyDown += (_, e) =>
@@ -169,9 +207,37 @@ public sealed class FlyoutForm : Form
             }
             else
             {
-                Hide();
+                HideFlyout();
             }
         };
+    }
+
+    private void OnAllAnimationsCompleted()
+    {
+        if (!_pendingRepaintAfterAnim || IsDisposed || !IsHandleCreated) return;
+        _pendingRepaintAfterAnim = false;
+        try
+        {
+            BeginInvoke(() =>
+            {
+                if (!IsDisposed && Visible)
+                    Invalidate();
+            });
+        }
+        catch { }
+    }
+
+    private void StopOpenAnimation()
+    {
+        _openAnimHandle?.Dispose();
+        _openAnimHandle = null;
+    }
+
+    private void HideFlyout()
+    {
+        StopOpenAnimation();
+        Opacity = TargetOpacity;
+        Hide();
     }
 
     public void SwitchTab(int tab)
@@ -182,14 +248,19 @@ public sealed class FlyoutForm : Form
         _activeTab = tab;
         _tabControl.SelectedIndex = tab;
         _hoveredCardIndex = -1;
+        _hoveredSparkIndex = -1;
+        _hoveredRemoveIndex = -1;
         _sensorsScrollOffset = 0;
         if (tab is 0 or 1)
         {
             _settings.ActiveFlyoutTab = tab;
-            _settings.Save();
+            _settings.SaveDeferred();
         }
         if (tab == 2)
+        {
+            _settingsPanel.UpdatePreviewSnapshot(_snap);
             _settingsPanel.RefreshFromSettings();
+        }
         ApplyScaledSize();
         if (Visible) PositionNearTaskbar();
         Invalidate();
@@ -200,6 +271,7 @@ public sealed class FlyoutForm : Form
         _inSensorPicker = false;
         _activeTab = 2;
         _tabControl.SelectedIndex = 2;
+        _settingsPanel.UpdatePreviewSnapshot(_snap);
         _settingsPanel.RefreshFromSettings();
         ShowNearTaskbar();
     }
@@ -220,7 +292,10 @@ public sealed class FlyoutForm : Form
         _activeTab = _pickerReturnTab;
         _tabControl.SelectedIndex = _activeTab;
         if (_activeTab == 2)
+        {
+            _settingsPanel.UpdatePreviewSnapshot(_snap);
             _settingsPanel.RefreshFromSettings();
+        }
         ApplyScaledSize();
         Invalidate();
     }
@@ -229,7 +304,7 @@ public sealed class FlyoutForm : Form
     {
         if (_activeTab != 1) return;
         int total = _settings.GetPinnedSensors().Count;
-        int maxOffset = Math.Max(0, total - GetVisibleSlotCount());
+        int maxOffset = Math.Max(0, total - GetVisibleSensorSlots());
         if (maxOffset <= 0) return;
 
         int delta = e.Delta > 0 ? -1 : 1;
@@ -237,6 +312,8 @@ public sealed class FlyoutForm : Form
         if (next != _sensorsScrollOffset)
         {
             _sensorsScrollOffset = next;
+            _hoveredSparkIndex = -1;
+            _hoveredRemoveIndex = -1;
             Invalidate();
         }
     }
@@ -273,21 +350,22 @@ public sealed class FlyoutForm : Form
     private bool NeedsAdminBanner() =>
         _snap is not null && !_snap.IsElevated && !_snap.LibreHardwareActive;
 
-    private int GetCardCount() =>
+    private int GetComponentCardCount() =>
         _snap is null
-            ? 3
-            : 2 + (_snap.HasBattery ? 1 : 0)
+            ? 2
+            : 1 + (_snap.HasBattery ? 1 : 0)
                 + (_snap.IgpuName is not null || _snap.IgpuPowerW.HasValue || _snap.IgpuTempC.HasValue ? 1 : 0)
                 + (_snap.DgpuName is not null || _snap.DgpuPowerW.HasValue || _snap.DgpuTempC.HasValue ? 1 : 0);
 
-    private int GetVisibleSlotCount() => Math.Max(4, GetCardCount());
+    private int GetContentBaseHeight() => Math.Max(372, 120 + GetComponentCardCount() * 84);
+    private int GetVisibleSensorSlots() => Math.Max(4, GetContentBaseHeight() / 84);
 
     private void ApplyScaledSize(float? explicitScale = null)
     {
         float s = explicitScale ?? ScaleFactor;
         int bannerH = NeedsAdminBanner() ? 34 : 0;
         int tabBarH = 34;
-        int contentH = GetVisibleSlotCount() * 92;
+        int contentH = GetContentBaseHeight();
 
         int targetWidth = (int)Math.Round(396 * s);
         int targetHeight = (int)Math.Round((44 + tabBarH + bannerH + contentH + 30) * s);
@@ -308,11 +386,18 @@ public sealed class FlyoutForm : Form
 
         int closeW = (int)Math.Round(28 * s);
         int resetW = (int)Math.Round(56 * s);
+        int addW = (int)Math.Round(56 * s);
         int backW = (int)Math.Round(64 * s);
 
         _closeBtn.Bounds = new Rectangle(Width - margin - closeW, btnY, closeW, btnH);
         _resetBtn.Bounds = new Rectangle(_closeBtn.Left - gap - resetW, btnY, resetW, btnH);
         _backBtn.Bounds = new Rectangle(margin, btnY, backW, btnH);
+
+        int pinnedCount = _settings.GetPinnedSensors().Count;
+        bool showAddBtn = !_inSensorPicker && _activeTab == 1 && pinnedCount > 0;
+        _addSensorBtn.Visible = showAddBtn;
+        if (showAddBtn)
+            _addSensorBtn.Bounds = new Rectangle(_resetBtn.Left - gap - addW, btnY, addW, btnH);
 
         _backBtn.Visible = _inSensorPicker;
         _resetBtn.Visible = !_inSensorPicker && _activeTab != 2;
@@ -321,7 +406,6 @@ public sealed class FlyoutForm : Form
         int tabY = (int)Math.Round(42 * s);
         int tabH = (int)Math.Round(28 * s);
         _tabControl.Bounds = new Rectangle(margin, tabY, Width - margin * 2, tabH);
-        int pinnedCount = _settings.GetPinnedSensors().Count;
         _tabControl.SetSegmentLabel(1, pinnedCount > 0 ? $"Sensors ({pinnedCount})" : "Sensors");
 
         bool showAdminBanner = !_inSensorPicker && _activeTab != 2 && NeedsAdminBanner();
@@ -343,7 +427,7 @@ public sealed class FlyoutForm : Form
             int pickW = (int)Math.Round(140 * s);
             int pickH = (int)Math.Round(30 * s);
             float contentTop = (showAdminBanner ? 112f : 78f) * s;
-            float contentH = GetVisibleSlotCount() * 92f * s;
+            float contentH = GetContentBaseHeight() * s;
             int pickY = (int)Math.Round(contentTop + contentH * 0.5f + 6f * s);
             _pickSensorsBtn.Bounds = new Rectangle((Width - pickW) / 2, pickY, pickW, pickH);
             _pickSensorsBtn.Visible = true;
@@ -379,8 +463,14 @@ public sealed class FlyoutForm : Form
         base.OnHandleCreated(e);
         try
         {
-            int corner = 2; // DWMWCP_ROUND
+            int dark = 1; // DWMWA_USE_IMMERSIVE_DARK_MODE
+            DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));
+            int corner = 2; // DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND
             DwmSetWindowAttribute(Handle, 33, ref corner, sizeof(int));
+            int borderColor = 0x0036363A; // DWMWA_BORDER_COLOR (COLORREF BGR)
+            DwmSetWindowAttribute(Handle, 34, ref borderColor, sizeof(int));
+            int backdrop = 3; // DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW (Acrylic)
+            DwmSetWindowAttribute(Handle, 38, ref backdrop, sizeof(int));
         }
         catch { }
     }
@@ -392,14 +482,22 @@ public sealed class FlyoutForm : Form
         _histories = histories;
 
         UpdateAccessibleSummary(snap);
+        if (_activeTab == 2 && !_inSensorPicker)
+            _settingsPanel.UpdatePreviewSnapshot(snap);
 
         int prevW = Width;
         int prevH = Height;
         ApplyScaledSize();
-        if ((Width != prevW || Height != prevH) && Visible)
+        if ((Width != prevW || Height != prevH) && Visible && _openAnimHandle is null)
             PositionNearTaskbar();
 
-        if (Visible) Invalidate();
+        if (!Visible) return;
+        if (AppleTheme.HasActiveAnimations)
+        {
+            _pendingRepaintAfterAnim = true;
+            return;
+        }
+        Invalidate();
     }
 
     private void UpdateAccessibleSummary(TelemetrySnapshot s)
@@ -431,7 +529,7 @@ public sealed class FlyoutForm : Form
     {
         if (Visible)
         {
-            Hide();
+            HideFlyout();
             return;
         }
         if (ShouldSuppressToggleAfterDeactivate(_lastDeactivatedUtc, DateTime.UtcNow))
@@ -442,13 +540,35 @@ public sealed class FlyoutForm : Form
 
     public void ShowNearTaskbar()
     {
+        bool wasHidden = !Visible;
         _autostartCached = StartupManager.GetCachedAutostartEnabled();
         float targetScale = GetCursorMonitorScaleFactor();
         ApplyScaledSize(targetScale);
         PositionNearTaskbar(targetScale);
-        if (!Visible) Show();
-        ApplyScaledSize();
-        PositionNearTaskbar();
+
+        if (wasHidden && AppleTheme.ShouldAnimate())
+        {
+            StopOpenAnimation();
+            _openAnimTargetTop = Top;
+            _openAnimOffsetPx = Math.Max(4, (int)Math.Round(8 * targetScale));
+            Opacity = 0.0;
+            Top = _openAnimTargetTop + _openAnimOffsetPx;
+            Show();
+            ApplyScaledSize();
+            PositionNearTaskbar();
+            _openAnimTargetTop = Top;
+            Top = _openAnimTargetTop + _openAnimOffsetPx;
+            _openAnimStartTs = System.Diagnostics.Stopwatch.GetTimestamp();
+            _openAnimHandle = AppleTheme.StartAnimation(this, OnOpenAnimFrame);
+        }
+        else
+        {
+            Opacity = TargetOpacity;
+            if (!Visible) Show();
+            ApplyScaledSize();
+            PositionNearTaskbar();
+        }
+
         Activate();
         Invalidate();
 
@@ -473,6 +593,24 @@ public sealed class FlyoutForm : Form
         });
     }
 
+    private bool OnOpenAnimFrame()
+    {
+        double elapsedMs = (double)(System.Diagnostics.Stopwatch.GetTimestamp() - _openAnimStartTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        double t = elapsedMs / 130.0;
+        if (t >= 1.0)
+        {
+            Opacity = TargetOpacity;
+            Top = _openAnimTargetTop;
+            _openAnimHandle = null;
+            return false;
+        }
+
+        double eased = AppleTheme.EaseOutCubic(t);
+        Opacity = TargetOpacity * eased;
+        Top = _openAnimTargetTop + (int)Math.Round(_openAnimOffsetPx * (1.0 - eased));
+        return true;
+    }
+
     private void PositionNearTaskbar(float? explicitScale = null)
     {
         float s = explicitScale ?? ScaleFactor;
@@ -484,29 +622,82 @@ public sealed class FlyoutForm : Form
 
     private void OnFormMouseMove(object? sender, MouseEventArgs e)
     {
-        int hovered = -1;
+        int hoveredCard = -1;
         for (int i = 0; i < _cardRects.Count; i++)
         {
             if (_cardRects[i].Contains(e.Location))
             {
-                hovered = i;
+                hoveredCard = i;
                 break;
             }
         }
-        if (hovered != _hoveredCardIndex)
+
+        int hoveredSpark = -1;
+        float relX = 0f;
+        for (int i = 0; i < _sparkTargets.Count; i++)
         {
-            _hoveredCardIndex = hovered;
-            Invalidate();
+            RectangleF sr = _sparkTargets[i].Rect;
+            if (sr.Contains(e.Location))
+            {
+                hoveredSpark = i;
+                relX = Math.Clamp((e.X - sr.X) / Math.Max(1f, sr.Width), 0f, 1f);
+                break;
+            }
         }
+
+        int hoveredRemove = -1;
+        for (int i = 0; i < _removeTargets.Count; i++)
+        {
+            if (_removeTargets[i].Rect.Contains(e.Location))
+            {
+                hoveredRemove = i;
+                break;
+            }
+        }
+
+        bool needsPaint = hoveredCard != _hoveredCardIndex
+                       || hoveredSpark != _hoveredSparkIndex
+                       || (hoveredSpark != -1 && Math.Abs(relX - _hoveredSparkRelX) > 0.01f)
+                       || hoveredRemove != _hoveredRemoveIndex;
+
+        _hoveredCardIndex = hoveredCard;
+        _hoveredSparkIndex = hoveredSpark;
+        _hoveredSparkRelX = relX;
+        _hoveredRemoveIndex = hoveredRemove;
+        Cursor = hoveredRemove != -1 ? Cursors.Hand : Cursors.Default;
+
+        if (needsPaint)
+            Invalidate();
 
         string tip = "";
         if (_badgeRect.Contains(e.Location))
             tip = _badgeTooltip;
         else if (_wallBarRect.Contains(e.Location))
             tip = _wallBarTooltip;
+        else if (hoveredRemove != -1)
+            tip = "Unpin sensor";
 
         if (_toolTip.GetToolTip(this) != tip)
             _toolTip.SetToolTip(this, tip);
+    }
+
+    private void OnFormMouseDown(object? sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left || _activeTab != 1 || _inSensorPicker) return;
+
+        for (int i = 0; i < _removeTargets.Count; i++)
+        {
+            if (!_removeTargets[i].Rect.Contains(e.Location)) continue;
+            string removeId = _removeTargets[i].SensorId;
+            var remaining = _settings.GetPinnedSensors().Where(s => s.Id != removeId).ToList();
+            _settings.SetPinnedSensors(remaining);
+            _settings.SaveDeferred();
+            _hoveredRemoveIndex = -1;
+            _hoveredSparkIndex = -1;
+            _hoveredCardIndex = -1;
+            _onSettingsChangedCallback();
+            return;
+        }
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -520,16 +711,21 @@ public sealed class FlyoutForm : Form
         _wallBarRect = RectangleF.Empty;
         _wallBarTooltip = "";
         _cardRects.Clear();
-        g.DrawRectangle(_borderPen, 0, 0, Width - 1, Height - 1);
+        _sparkTargets.Clear();
+        _removeTargets.Clear();
+        g.DrawRectangle(AppleTheme.GetPen(AppleTheme.BorderStrong, 1f), 0, 0, Width - 1, Height - 1);
 
+        int rightActionLeft = _addSensorBtn.Visible
+            ? _addSensorBtn.Left
+            : (_resetBtn.Visible ? _resetBtn.Left : _closeBtn.Left);
         _badgeRect = TelemetryCardRenderer.DrawHeader(
-            g, s, Width, _inSensorPicker,
-            _backBtn.Right, _resetBtn.Left, _resetBtn.Visible, _closeBtn.Left,
+            g, s, _inSensorPicker,
+            _backBtn.Right, rightActionLeft, _closeBtn.Left,
             AppVersion, _snap, out _badgeTooltip);
 
         if (_inSensorPicker || _activeTab == 2)
         {
-            TelemetryCardRenderer.DrawFooter(g, s, Width, Height, _dividerPen, _settings, _autostartCached);
+            TelemetryCardRenderer.DrawFooter(g, s, Width, Height, _settings, _autostartCached);
             return;
         }
 
@@ -543,7 +739,7 @@ public sealed class FlyoutForm : Form
                 new Rectangle(0, (int)Math.Round(78 * s), Width, Math.Max(40, Height - (int)Math.Round(108 * s))),
                 AppleTheme.TextMuted,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
-            TelemetryCardRenderer.DrawFooter(g, s, Width, Height, _dividerPen, _settings, _autostartCached);
+            TelemetryCardRenderer.DrawFooter(g, s, Width, Height, _settings, _autostartCached);
             return;
         }
 
@@ -557,13 +753,51 @@ public sealed class FlyoutForm : Form
         if (_activeTab == 1)
         {
             DrawCustomSensorsTab(g, s, y);
-            TelemetryCardRenderer.DrawFooter(g, s, Width, Height, _dividerPen, _settings, _autostartCached);
+            TelemetryCardRenderer.DrawFooter(g, s, Width, Height, _settings, _autostartCached);
             return;
         }
 
-        float rowH = 84 * s;
-        float rowGap = 8 * s;
+        // 1. Hero Summary Card (Wall Power on AC/Desktop, System Power on Battery)
+        double restBase = _settings.EffectiveRestOfSystemWatts(_snap.HasBattery);
+        bool onBattery = _snap.PowerOnline == false;
+        string heroTitle = onBattery ? "System Power" : "Wall Power";
+        string wallPrefix = !_snap.HasBattery ? "Desktop · " : "";
+        string heroSub = onBattery
+            ? "Unplugged (Running on battery)"
+            : _snap.WallPowerIsEstimated
+                ? string.Create(CultureInfo.InvariantCulture, $"{wallPrefix}Est. {_settings.AdapterEfficiency * 100:F0}% eff · +{restBase:F0}W base")
+                : _snap.HardwareWallPowerW.HasValue
+                    ? "Hardware ACPI Power Meter"
+                    : "Plugged in";
+        string heroVal = onBattery
+            ? PowerCalculator.FormatWatts(_snap.TotalSystemPowerW ?? _snap.BatteryPowerW)
+            : PowerCalculator.FormatWatts(_snap.WallPowerW, estimated: _snap.WallPowerIsEstimated);
+        string? heroBadge = onBattery ? "BAT" : "AC";
+        Color heroColor = onBattery ? AppleTheme.AccentBlue : AppleTheme.AccentAmber;
+        MetricHistory? heroHist = onBattery
+            ? _histories.GetValueOrDefault("sysW") ?? _histories.GetValueOrDefault("battW")
+            : _histories.GetValueOrDefault("wallW");
 
+        float heroH = 112 * s;
+        float rowH = 76 * s;
+        float rowGap = 8 * s;
+        int heroIdx = _cardRects.Count;
+        float? heroScrub = _hoveredSparkIndex == heroIdx ? _hoveredSparkRelX : null;
+
+        RectangleF heroRect = TelemetryCardRenderer.DrawHeroPowerCard(
+            g, s, Width, y, heroH, heroIdx == _hoveredCardIndex,
+            heroTitle, heroSub, heroVal, heroBadge, heroColor,
+            heroHist, heroColor,
+            onBattery ? null : _snap, restBase,
+            heroScrub,
+            out RectangleF heroSparkRect,
+            out _wallBarRect,
+            out _wallBarTooltip);
+        _cardRects.Add(heroRect);
+        _sparkTargets.Add(new SparkHitTarget(heroSparkRect));
+        y += heroH + rowGap;
+
+        // 2. CPU
         AddCard(g, s, y, rowH,
             "CPU",
             TelemetryCardRenderer.CleanHardwareName(_snap.CpuName),
@@ -575,6 +809,7 @@ public sealed class FlyoutForm : Form
             TelemetryCardRenderer.FormatTempRange(_histories.GetValueOrDefault("cpuC"), _settings.UseFahrenheit));
         y += rowH + rowGap;
 
+        // 3. iGPU
         if (_snap.IgpuName is not null || _snap.IgpuPowerW.HasValue || _snap.IgpuTempC.HasValue)
         {
             AddCard(g, s, y, rowH,
@@ -589,6 +824,7 @@ public sealed class FlyoutForm : Form
             y += rowH + rowGap;
         }
 
+        // 4. dGPU
         if (_snap.DgpuName is not null || _snap.DgpuPowerW.HasValue || _snap.DgpuTempC.HasValue)
         {
             AddCard(g, s, y, rowH,
@@ -603,6 +839,7 @@ public sealed class FlyoutForm : Form
             y += rowH + rowGap;
         }
 
+        // 5. Battery
         if (_snap.HasBattery)
         {
             string battSub = _snap.IsCharging == true
@@ -631,41 +868,9 @@ public sealed class FlyoutForm : Form
                 null,
                 signedStats: true,
                 batteryPercent: _snap.BatteryChargePercent);
-            y += rowH + rowGap;
         }
 
-        double restBase = _settings.EffectiveRestOfSystemWatts(_snap.HasBattery);
-        string wallPrefix = !_snap.HasBattery ? "Desktop · " : "";
-        string wallSub = _snap.PowerOnline == false
-            ? "Unplugged (Running on battery)"
-            : _snap.WallPowerIsEstimated
-                ? string.Create(CultureInfo.InvariantCulture, $"{wallPrefix}Est. {_settings.AdapterEfficiency * 100:F0}% eff · +{restBase:F0}W base")
-                : _snap.HardwareWallPowerW.HasValue
-                    ? "Hardware ACPI Power Meter"
-                    : "Plugged in";
-        string wallVal = _snap.PowerOnline == false
-            ? "0.0 W"
-            : PowerCalculator.FormatWatts(_snap.WallPowerW, estimated: _snap.WallPowerIsEstimated);
-        string? wallBadge = _snap.PowerOnline == true || !_snap.HasBattery
-            ? "AC"
-            : _snap.PowerOnline == false ? "BAT" : null;
-        Color wallColor = _snap.PowerOnline == true || !_snap.HasBattery
-            ? AppleTheme.AccentAmber
-            : AppleTheme.TextTertiary;
-
-        AddCard(g, s, y, rowH,
-            "Wall Power",
-            wallSub,
-            wallVal,
-            wallBadge,
-            wallColor,
-            _histories.GetValueOrDefault("wallW"),
-            AppleTheme.AccentAmber,
-            null,
-            wallBreakdown: _snap.PowerOnline != false ? _snap : null,
-            restBase: restBase);
-
-        TelemetryCardRenderer.DrawFooter(g, s, Width, Height, _dividerPen, _settings, _autostartCached);
+        TelemetryCardRenderer.DrawFooter(g, s, Width, Height, _settings, _autostartCached);
     }
 
     private void AddCard(
@@ -683,33 +888,42 @@ public sealed class FlyoutForm : Form
         string? extraStat,
         bool signedStats = false,
         double? batteryPercent = null,
-        TelemetrySnapshot? wallBreakdown = null,
-        double restBase = 0,
-        string? statsOverride = null)
+        string? statsOverride = null,
+        string? customSensorType = null,
+        string? removableSensorId = null)
     {
-        bool hovered = _cardRects.Count == _hoveredCardIndex;
+        int cardIdx = _cardRects.Count;
+        bool hovered = cardIdx == _hoveredCardIndex;
+        float? scrubRelX = _hoveredSparkIndex == cardIdx ? _hoveredSparkRelX : null;
+        bool showRemove = hovered && removableSensorId is not null;
+        int removeSlot = _removeTargets.Count;
+        bool removeHovered = showRemove && _hoveredRemoveIndex == removeSlot;
+
         RectangleF rect = TelemetryCardRenderer.DrawMetricRow(
-            g, s, Width, y, h, hovered, _mutedBrush,
+            g, s, Width, y, h, hovered,
             title, subtitle, primaryValue, pillText, pillColor,
             history, sparkColor, extraStat,
-            out RectangleF barRect, out string barTip,
-            signedStats, batteryPercent, wallBreakdown, restBase, statsOverride);
+            scrubRelX,
+            out RectangleF sparkRect,
+            out RectangleF removeRect,
+            signedStats, batteryPercent, statsOverride,
+            customSensorType, _settings.UseFahrenheit,
+            showRemove, removeHovered);
+
         _cardRects.Add(rect);
-        if (!barRect.IsEmpty)
-        {
-            _wallBarRect = barRect;
-            _wallBarTooltip = barTip;
-        }
+        _sparkTargets.Add(new SparkHitTarget(sparkRect));
+        if (removableSensorId is not null && !removeRect.IsEmpty)
+            _removeTargets.Add(new RemoveHitTarget(removeRect, removableSensorId));
     }
 
     private void DrawCustomSensorsTab(Graphics g, float s, float y)
     {
         IReadOnlyList<CustomSensorConfig> pinned = _settings.GetPinnedSensors();
-        int visibleSlots = GetVisibleSlotCount();
+        int visibleSlots = GetVisibleSensorSlots();
         if (pinned.Count == 0)
         {
             Font emptyFont = AppleTheme.GetFont(11.5f, FontStyle.Regular, s);
-            float emptyY = y + visibleSlots * 92f * s * 0.5f - 24f * s;
+            float emptyY = y + GetContentBaseHeight() * s * 0.5f - 24f * s;
             TextRenderer.DrawText(
                 g,
                 "No custom system sensors pinned yet.",
@@ -720,7 +934,7 @@ public sealed class FlyoutForm : Form
             return;
         }
 
-        float rowH = 84 * s;
+        float rowH = 76 * s;
         float rowGap = 8 * s;
         int maxStart = Math.Max(0, pinned.Count - visibleSlots);
         int start = Math.Clamp(_sensorsScrollOffset, 0, maxStart);
@@ -756,7 +970,9 @@ public sealed class FlyoutForm : Form
                 hist,
                 accent,
                 null,
-                statsOverride: stats);
+                statsOverride: stats,
+                customSensorType: sensorType,
+                removableSensorId: cfg.Id);
             y += rowH + rowGap;
         }
 
@@ -777,10 +993,9 @@ public sealed class FlyoutForm : Form
     {
         if (disposing)
         {
+            AppleTheme.AllAnimationsCompleted -= OnAllAnimationsCompleted;
+            StopOpenAnimation();
             _toolTip.Dispose();
-            _borderPen.Dispose();
-            _dividerPen.Dispose();
-            _mutedBrush.Dispose();
         }
         base.Dispose(disposing);
     }
