@@ -195,9 +195,9 @@ public sealed class PowerMathTests
     }
 
     [Fact]
-    public void AppVersion_Reflects0130()
+    public void AppVersion_Reflects0131()
     {
-        Assert.Equal("0.13.0", FlyoutForm.AppVersion);
+        Assert.Equal("0.13.1", FlyoutForm.AppVersion);
     }
 
     [Fact]

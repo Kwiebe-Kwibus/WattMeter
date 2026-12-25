@@ -161,6 +161,9 @@ public static class AppleTheme
 
     public static bool ShouldAnimate()
     {
+        if (!Application.MessageLoop)
+            return false;
+
         try
         {
             return !SystemParametersInfo(SPI_GETCLIENTAREAANIMATION, 0, out bool enabled, 0) || enabled;
