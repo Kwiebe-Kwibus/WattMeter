@@ -197,7 +197,7 @@ public sealed class PowerMathTests
     [Fact]
     public void AppVersion_Reflects0132()
     {
-        Assert.Equal("0.13.3", FlyoutForm.AppVersion);
+        Assert.Equal("0.13.4", FlyoutForm.AppVersion);
     }
 
     [Fact]
@@ -855,5 +855,36 @@ public sealed class PowerMathTests
         };
         _ = settingsPanel.Handle;
         settingsPanel.HideTooltips();
+    }
+
+    [Fact]
+    public void TelemetryCardRenderer_DrawMetricRow_AnimatesTopRightRemoveButtonWithoutErrors()
+    {
+        using var bmp = new System.Drawing.Bitmap(396, 100);
+        using var g = System.Drawing.Graphics.FromImage(bmp);
+
+        TelemetryCardRenderer.DrawMetricRow(
+            g, 1f, 396, 10f, 76f, false,
+            "RAM Load", "Memory · Data", "25.9 GB", null, AppleTheme.AccentBlue,
+            null, AppleTheme.AccentBlue, null, null,
+            out _, out var restRemoveRect, removeProgress: 0f, removeHovered: false);
+        Assert.True(restRemoveRect.IsEmpty);
+
+        TelemetryCardRenderer.DrawMetricRow(
+            g, 1f, 396, 10f, 76f, true,
+            "RAM Load", "Memory · Data", "25.9 GB", null, AppleTheme.AccentBlue,
+            null, AppleTheme.AccentBlue, null, null,
+            out _, out var midRemoveRect, removeProgress: 0.5f, removeHovered: false);
+        Assert.False(midRemoveRect.IsEmpty);
+        Assert.True(midRemoveRect.Top < 20f);
+
+        TelemetryCardRenderer.DrawMetricRow(
+            g, 1f, 396, 10f, 76f, true,
+            "RAM Load", "Memory · Data", "25.9 GB", null, AppleTheme.AccentBlue,
+            null, AppleTheme.AccentBlue, null, null,
+            out _, out var fullRemoveRect, removeProgress: 1f, removeHovered: true);
+        Assert.False(fullRemoveRect.IsEmpty);
+        Assert.True(fullRemoveRect.Right <= 396 - 26 + 1);
+        Assert.True(fullRemoveRect.Top < 20f);
     }
 }

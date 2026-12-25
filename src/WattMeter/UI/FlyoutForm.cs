@@ -62,6 +62,11 @@ public sealed class FlyoutForm : Form
     private int _openAnimTargetTop;
     private int _openAnimOffsetPx;
 
+    private readonly Dictionary<string, float> _sensorHoverProgress = new(StringComparer.Ordinal);
+    private readonly List<string?> _cardSensorIds = [];
+    private IDisposable? _sensorHoverAnimHandle;
+    private long _sensorHoverLastTs;
+
     private static readonly double TargetOpacity = 0.97;
 
     public static string AppVersion =>
@@ -198,6 +203,9 @@ public sealed class FlyoutForm : Form
                 _hoveredCardIndex = -1;
                 _hoveredSparkIndex = -1;
                 _hoveredRemoveIndex = -1;
+                Cursor = Cursors.Default;
+                if (_activeTab == 1 && !_inSensorPicker)
+                    SyncSensorHoverAnimation();
                 Invalidate();
             }
         };
@@ -258,9 +266,116 @@ public sealed class FlyoutForm : Form
         }
     }
 
+    private string? GetHoveredRemovableSensorId() =>
+        _activeTab == 1 && !_inSensorPicker && _hoveredCardIndex >= 0 && _hoveredCardIndex < _cardSensorIds.Count
+            ? _cardSensorIds[_hoveredCardIndex]
+            : null;
+
+    private void StopSensorHoverAnimation()
+    {
+        _sensorHoverAnimHandle?.Dispose();
+        _sensorHoverAnimHandle = null;
+    }
+
+    private void SyncSensorHoverAnimation()
+    {
+        string? targetId = GetHoveredRemovableSensorId();
+        if (!AppleTheme.ShouldAnimate())
+        {
+            StopSensorHoverAnimation();
+            _sensorHoverProgress.Clear();
+            if (targetId is not null)
+                _sensorHoverProgress[targetId] = 1f;
+            Invalidate();
+            return;
+        }
+
+        if (targetId is not null && !_sensorHoverProgress.ContainsKey(targetId))
+            _sensorHoverProgress[targetId] = 0f;
+
+        bool needsAnim = false;
+        foreach (var kv in _sensorHoverProgress)
+        {
+            float goal = kv.Key == targetId ? 1f : 0f;
+            if (Math.Abs(kv.Value - goal) > 0.001f)
+            {
+                needsAnim = true;
+                break;
+            }
+        }
+
+        if (!needsAnim)
+        {
+            StopSensorHoverAnimation();
+            return;
+        }
+
+        if (_sensorHoverAnimHandle is null)
+        {
+            _sensorHoverLastTs = System.Diagnostics.Stopwatch.GetTimestamp();
+            _sensorHoverAnimHandle = AppleTheme.StartAnimation(this, OnSensorHoverAnimFrame);
+        }
+    }
+
+    private bool OnSensorHoverAnimFrame()
+    {
+        if (_isDisposing || Disposing || IsDisposed || !Visible || _activeTab != 1 || _inSensorPicker)
+        {
+            _sensorHoverAnimHandle = null;
+            return false;
+        }
+
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        float dtSec = (float)(now - _sensorHoverLastTs) / System.Diagnostics.Stopwatch.Frequency;
+        _sensorHoverLastTs = now;
+        float step = Math.Clamp(dtSec, 0.001f, 0.05f) / 0.15f;
+
+        string? targetId = GetHoveredRemovableSensorId();
+        bool stillAnimating = false;
+        List<string>? toRemove = null;
+
+        foreach (var key in _sensorHoverProgress.Keys.ToList())
+        {
+            float current = _sensorHoverProgress[key];
+            float goal = key == targetId ? 1f : 0f;
+            float next = current < goal
+                ? Math.Min(goal, current + step)
+                : Math.Max(goal, current - step);
+
+            if (next <= 0.001f && goal == 0f)
+            {
+                toRemove ??= [];
+                toRemove.Add(key);
+            }
+            else
+            {
+                _sensorHoverProgress[key] = next;
+                if (Math.Abs(next - goal) > 0.001f)
+                    stillAnimating = true;
+            }
+        }
+
+        if (toRemove is not null)
+        {
+            foreach (string key in toRemove)
+                _sensorHoverProgress.Remove(key);
+        }
+
+        Invalidate();
+        Update();
+        if (!stillAnimating)
+        {
+            _sensorHoverAnimHandle = null;
+            return false;
+        }
+        return true;
+    }
+
     private void HideFlyout()
     {
         StopOpenAnimation();
+        StopSensorHoverAnimation();
+        _sensorHoverProgress.Clear();
         HideFormTooltips();
         if (_isDisposing || Disposing || IsDisposed) return;
         Hide();
@@ -280,6 +395,8 @@ public sealed class FlyoutForm : Form
     {
         if (tab is < 0 or > 2) return;
         if (_activeTab == tab && !_inSensorPicker) return;
+        StopSensorHoverAnimation();
+        _sensorHoverProgress.Clear();
         HideFormTooltips();
         _inSensorPicker = false;
         _activeTab = tab;
@@ -315,6 +432,8 @@ public sealed class FlyoutForm : Form
 
     private void OpenSensorPicker(int returnTab)
     {
+        StopSensorHoverAnimation();
+        _sensorHoverProgress.Clear();
         HideFormTooltips();
         _pickerReturnTab = returnTab;
         _inSensorPicker = true;
@@ -350,8 +469,10 @@ public sealed class FlyoutForm : Form
         if (next != _sensorsScrollOffset)
         {
             _sensorsScrollOffset = next;
+            _hoveredCardIndex = -1;
             _hoveredSparkIndex = -1;
             _hoveredRemoveIndex = -1;
+            SyncSensorHoverAnimation();
             Invalidate();
         }
     }
@@ -704,7 +825,8 @@ public sealed class FlyoutForm : Form
             }
         }
 
-        bool needsPaint = hoveredCard != _hoveredCardIndex
+        bool cardChanged = hoveredCard != _hoveredCardIndex;
+        bool needsPaint = cardChanged
                        || hoveredSpark != _hoveredSparkIndex
                        || (hoveredSpark != -1 && Math.Abs(relX - _hoveredSparkRelX) > 0.01f)
                        || hoveredRemove != _hoveredRemoveIndex;
@@ -714,6 +836,9 @@ public sealed class FlyoutForm : Form
         _hoveredSparkRelX = relX;
         _hoveredRemoveIndex = hoveredRemove;
         Cursor = hoveredRemove != -1 ? Cursors.Hand : Cursors.Default;
+
+        if (cardChanged && _activeTab == 1 && !_inSensorPicker)
+            SyncSensorHoverAnimation();
 
         if (needsPaint)
             Invalidate();
@@ -744,12 +869,14 @@ public sealed class FlyoutForm : Form
         {
             if (!_removeTargets[i].Rect.Contains(e.Location)) continue;
             string removeId = _removeTargets[i].SensorId;
+            _sensorHoverProgress.Remove(removeId);
             var remaining = _settings.GetPinnedSensors().Where(s => s.Id != removeId).ToList();
             _settings.SetPinnedSensors(remaining);
             _settings.SaveDeferred();
             _hoveredRemoveIndex = -1;
             _hoveredSparkIndex = -1;
             _hoveredCardIndex = -1;
+            SyncSensorHoverAnimation();
             _onSettingsChangedCallback();
             return;
         }
@@ -766,6 +893,7 @@ public sealed class FlyoutForm : Form
         _wallBarRect = RectangleF.Empty;
         _wallBarTooltip = "";
         _cardRects.Clear();
+        _cardSensorIds.Clear();
         _sparkTargets.Clear();
         _removeTargets.Clear();
         g.DrawRectangle(AppleTheme.GetPen(AppleTheme.BorderStrong, 1f), 0, 0, Width - 1, Height - 1);
@@ -849,6 +977,7 @@ public sealed class FlyoutForm : Form
             out _wallBarRect,
             out _wallBarTooltip);
         _cardRects.Add(heroRect);
+        _cardSensorIds.Add(null);
         _sparkTargets.Add(new SparkHitTarget(heroSparkRect));
         y += heroH + rowGap;
 
@@ -950,9 +1079,10 @@ public sealed class FlyoutForm : Form
         int cardIdx = _cardRects.Count;
         bool hovered = cardIdx == _hoveredCardIndex;
         float? scrubRelX = _hoveredSparkIndex == cardIdx ? _hoveredSparkRelX : null;
-        bool showRemove = hovered && removableSensorId is not null;
+        float rawRemove = removableSensorId is not null && _sensorHoverProgress.TryGetValue(removableSensorId, out float rp) ? rp : 0f;
+        float easedRemove = rawRemove > 0f ? (float)AppleTheme.EaseOutCubic(rawRemove) : 0f;
         int removeSlot = _removeTargets.Count;
-        bool removeHovered = showRemove && _hoveredRemoveIndex == removeSlot;
+        bool removeHovered = easedRemove > 0.05f && _hoveredRemoveIndex == removeSlot;
 
         RectangleF rect = TelemetryCardRenderer.DrawMetricRow(
             g, s, Width, y, h, hovered,
@@ -963,9 +1093,10 @@ public sealed class FlyoutForm : Form
             out RectangleF removeRect,
             signedStats, batteryPercent, statsOverride,
             customSensorType, _settings.UseFahrenheit,
-            showRemove, removeHovered);
+            easedRemove, removeHovered);
 
         _cardRects.Add(rect);
+        _cardSensorIds.Add(removableSensorId);
         _sparkTargets.Add(new SparkHitTarget(sparkRect));
         if (removableSensorId is not null && !removeRect.IsEmpty)
             _removeTargets.Add(new RemoveHitTarget(removeRect, removableSensorId));
@@ -1051,6 +1182,7 @@ public sealed class FlyoutForm : Form
         {
             AppleTheme.AllAnimationsCompleted -= OnAllAnimationsCompleted;
             StopOpenAnimation();
+            StopSensorHoverAnimation();
             _toolTip.Dispose();
         }
         base.Dispose(disposing);

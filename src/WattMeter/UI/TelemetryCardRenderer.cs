@@ -241,7 +241,7 @@ internal static class TelemetryCardRenderer
         string? statsOverride = null,
         string? customSensorType = null,
         bool useFahrenheit = false,
-        bool showRemoveAction = false,
+        float removeProgress = 0f,
         bool removeHovered = false)
     {
         removeRect = RectangleF.Empty;
@@ -290,7 +290,49 @@ internal static class TelemetryCardRenderer
         }
         else
         {
-            var r1 = new Rectangle((int)Math.Round(padX), row1Y, Math.Max(20, (int)Math.Round(rightEdge - padX)), row1H);
+            float clampedRemove = Math.Clamp(removeProgress, 0f, 1f);
+            float removeShift = 0f;
+            if (clampedRemove > 0.001f)
+            {
+                float chipSz = 18f * s;
+                removeShift = (chipSz + 6f * s) * clampedRemove;
+                float chipY = row1Y + (row1H - chipSz) * 0.5f;
+                removeRect = new RectangleF(rightEdge - chipSz, chipY, chipSz, chipSz);
+                float slideInX = (1f - clampedRemove) * 4f * s;
+                var drawRect = new RectangleF(removeRect.X + slideInX, removeRect.Y, removeRect.Width, removeRect.Height);
+
+                Color bgCol = Color.FromArgb(
+                    (int)Math.Round((removeHovered ? 62 : 255) * clampedRemove),
+                    removeHovered ? AppleTheme.AccentRed : AppleTheme.BgElevated);
+                Color borderCol = Color.FromArgb(
+                    (int)Math.Round(255 * clampedRemove),
+                    removeHovered ? AppleTheme.AccentRed : AppleTheme.BorderStrong);
+                Color xCol = Color.FromArgb(
+                    (int)Math.Round(255 * clampedRemove),
+                    removeHovered ? AppleTheme.TextPrimary : AppleTheme.TextSecondary);
+
+                using (var chipPath = AppleTheme.RoundedRect(drawRect, 5f * s))
+                using (var chipBrush = new SolidBrush(bgCol))
+                using (var chipPen = new Pen(borderCol, 1f))
+                {
+                    g.FillPath(chipBrush, chipPath);
+                    g.DrawPath(chipPen, chipPath);
+                }
+
+                float cx = drawRect.X + drawRect.Width * 0.5f;
+                float cy = drawRect.Y + drawRect.Height * 0.5f;
+                float arm = 3.2f * s;
+                using var xPen = new Pen(xCol, Math.Max(1.3f, 1.45f * s))
+                {
+                    StartCap = LineCap.Round,
+                    EndCap = LineCap.Round
+                };
+                g.DrawLine(xPen, cx - arm, cy - arm, cx + arm, cy + arm);
+                g.DrawLine(xPen, cx + arm, cy - arm, cx - arm, cy + arm);
+            }
+
+            int valRightEdge = (int)Math.Round(rightEdge - removeShift);
+            var r1 = new Rectangle((int)Math.Round(padX), row1Y, Math.Max(20, valRightEdge - (int)Math.Round(padX)), row1H);
             DrawTabularText(g, primaryValue, valFont, r1, AppleTheme.TextPrimary, alignRight: true);
             int titleW = Math.Max(20, r1.Width - valW - (int)Math.Round(8 * s));
             TextRenderer.DrawText(g, title, titleFont, new Rectangle(r1.X, r1.Y, titleW, r1.Height),
@@ -298,24 +340,6 @@ internal static class TelemetryCardRenderer
         }
 
         int subRight = (int)Math.Round(rightEdge);
-        if (showRemoveAction)
-        {
-            float chipSz = 16f * s;
-            removeRect = new RectangleF(rightEdge - chipSz, y + 25.5f * s, chipSz, chipSz);
-            using var chipPath = AppleTheme.RoundedRect(removeRect, 5f * s);
-            g.FillPath(AppleTheme.GetBrush(removeHovered ? Color.FromArgb(120, AppleTheme.AccentRed) : AppleTheme.BgElevated), chipPath);
-            g.DrawPath(AppleTheme.GetPen(removeHovered ? AppleTheme.AccentRed : AppleTheme.BorderStrong, 1f), chipPath);
-            Font xFont = AppleTheme.GetFont(9.5f, FontStyle.Bold, s);
-            TextRenderer.DrawText(
-                g,
-                "×",
-                xFont,
-                new Rectangle((int)Math.Round(removeRect.X), (int)Math.Round(removeRect.Y), (int)Math.Round(removeRect.Width), (int)Math.Round(removeRect.Height)),
-                removeHovered ? AppleTheme.TextPrimary : AppleTheme.TextMuted,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
-            subRight = (int)Math.Round(removeRect.Left - 6 * s);
-        }
-
         var subRect = new Rectangle((int)Math.Round(padX), (int)Math.Round(y + 25 * s), Math.Max(20, subRight - (int)Math.Round(padX)), (int)Math.Round(15 * s));
         TextRenderer.DrawText(g, subtitle, subFont, subRect, AppleTheme.TextMuted,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);

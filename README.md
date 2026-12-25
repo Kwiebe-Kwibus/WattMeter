@@ -1,6 +1,6 @@
 # WattMeter
 
-[![Version](https://img.shields.io/badge/version-v0.13.3-blue.svg)](https://github.com/Kwiebe-Kwibus/WattMeter/releases/tag/v0.13.3)
+[![Version](https://img.shields.io/badge/version-v0.13.4-blue.svg)](https://github.com/Kwiebe-Kwibus/WattMeter/releases/tag/v0.13.4)
 [![Author](https://img.shields.io/badge/author-Kwiebe--Kwibus-e6202d.svg)](https://github.com/Kwiebe-Kwibus)
 [![Windows](https://img.shields.io/badge/Windows-x64-0078D6.svg)](https://github.com/Kwiebe-Kwibus/WattMeter/releases)
 
