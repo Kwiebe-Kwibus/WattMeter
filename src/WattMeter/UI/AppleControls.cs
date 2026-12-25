@@ -117,6 +117,7 @@ public sealed class AppleButton : Control, IButtonControl
     public AppleButton()
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.Selectable | ControlStyles.SupportsTransparentBackColor, true);
+        SetStyle(ControlStyles.StandardDoubleClick, false);
         BackColor = Color.Transparent;
         Cursor = Cursors.Hand;
         AccessibleRole = AccessibleRole.PushButton;
@@ -245,6 +246,7 @@ public sealed class AppleSegmentedControl : Control
     public AppleSegmentedControl()
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.Selectable | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.StandardDoubleClick, false);
         Cursor = Cursors.Hand;
         AccessibleRole = AccessibleRole.PageTabList;
     }
@@ -480,6 +482,7 @@ public sealed class AppleToggleSwitch : Control
     public AppleToggleSwitch()
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.Selectable | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.StandardDoubleClick, false);
         Cursor = Cursors.Hand;
         TabStop = true;
         AccessibleRole = AccessibleRole.CheckButton;
@@ -635,9 +638,11 @@ public sealed class AppleToggleSwitch : Control
         float thumbW = thumbDia + squash;
         float travel = trackW - pad * 2f - thumbDia;
         float rawX = trackRect.X + pad + (float)(travel * _slideProgress);
-        float thumbX = _slideProgress > 0.5
-            ? Math.Max(trackRect.X + pad - 1.5f * s, rawX - squash)
-            : Math.Max(trackRect.X + pad - 1.5f * s, rawX);
+        float anchor = (float)Math.Clamp(_slideProgress, 0.0, 1.0);
+        float thumbX = Math.Clamp(
+            rawX - squash * anchor,
+            trackRect.X + pad - 1.5f * s,
+            trackRect.Right - pad - thumbW + 1.5f * s);
 
         var thumbRect = new RectangleF(thumbX, trackY + pad, thumbW, thumbDia);
         var shadowRect = new RectangleF(thumbRect.X, thumbRect.Y + 1f * s, thumbRect.Width, thumbRect.Height);
@@ -702,6 +707,7 @@ public sealed class AppleDropdown : Control
     public AppleDropdown()
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.Selectable | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.StandardDoubleClick, false);
         Cursor = Cursors.Hand;
         TabStop = true;
         AccessibleRole = AccessibleRole.ComboBox;
@@ -913,6 +919,7 @@ public sealed class AppleStepper : Control
     public AppleStepper()
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.Selectable | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.StandardDoubleClick, false);
         Cursor = Cursors.Hand;
         TabStop = true;
         AccessibleRole = AccessibleRole.SpinButton;
@@ -948,9 +955,13 @@ public sealed class AppleStepper : Control
 
     protected override void OnMouseWheel(MouseEventArgs e)
     {
+        if (Focused && e.Delta != 0 && ClientRectangle.Contains(PointToClient(Cursor.Position)))
+        {
+            Value = _value + (e.Delta > 0 ? _step : -_step);
+            if (e is HandledMouseEventArgs hme) hme.Handled = true;
+            return;
+        }
         base.OnMouseWheel(e);
-        if (e.Delta == 0) return;
-        Value = _value + (e.Delta > 0 ? _step : -_step);
     }
 
     protected override void OnMouseMove(MouseEventArgs e)

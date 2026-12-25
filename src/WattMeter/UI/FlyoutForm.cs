@@ -28,7 +28,7 @@ public sealed class FlyoutForm : Form
     private DateTime _lastDeactivatedUtc = DateTime.MinValue;
     private bool _autostartCached;
 
-    private readonly ToolTip _toolTip = new();
+    private readonly ToolTip _toolTip = AppleTheme.CreateToolTip(3000);
     private readonly AppleButton _resetBtn;
     private readonly AppleButton _addSensorBtn;
     private readonly AppleButton _closeBtn;
@@ -185,6 +185,14 @@ public sealed class FlyoutForm : Form
         MouseDown += OnFormMouseDown;
         MouseLeave += (_, _) =>
         {
+            if (!string.IsNullOrEmpty(_toolTip.GetToolTip(this)))
+            {
+                _toolTip.SetToolTip(this, "");
+                if (IsHandleCreated)
+                {
+                    try { _toolTip.Hide(this); } catch { }
+                }
+            }
             if (_hoveredCardIndex != -1 || _hoveredSparkIndex != -1 || _hoveredRemoveIndex != -1)
             {
                 _hoveredCardIndex = -1;
@@ -235,9 +243,25 @@ public sealed class FlyoutForm : Form
         _openAnimHandle = null;
     }
 
+    private void HideFormTooltips()
+    {
+        _settingsPanel.HideTooltips();
+        if (!IsHandleCreated) return;
+        try { _toolTip.Hide(this); } catch { }
+        Control[] headerButtons = [_resetBtn, _addSensorBtn, _closeBtn, _backBtn, _elevateBtn, _pickSensorsBtn];
+        foreach (Control btn in headerButtons)
+        {
+            if (btn.IsHandleCreated)
+            {
+                try { _toolTip.Hide(btn); } catch { }
+            }
+        }
+    }
+
     private void HideFlyout()
     {
         StopOpenAnimation();
+        HideFormTooltips();
         if (_isDisposing || Disposing || IsDisposed) return;
         Hide();
     }
@@ -256,6 +280,7 @@ public sealed class FlyoutForm : Form
     {
         if (tab is < 0 or > 2) return;
         if (_activeTab == tab && !_inSensorPicker) return;
+        HideFormTooltips();
         _inSensorPicker = false;
         _activeTab = tab;
         _tabControl.SelectedIndex = tab;
@@ -290,6 +315,7 @@ public sealed class FlyoutForm : Form
 
     private void OpenSensorPicker(int returnTab)
     {
+        HideFormTooltips();
         _pickerReturnTab = returnTab;
         _inSensorPicker = true;
         ApplyScaledSize();
@@ -453,13 +479,15 @@ public sealed class FlyoutForm : Form
         int panelTop = _inSensorPicker ? (int)Math.Round(46 * s) : (int)Math.Round(78 * s);
         int panelH = Math.Max(40, footerTop - panelTop - (int)Math.Round(4 * s));
 
+        int panelX = 1;
+        int panelW = Math.Max(1, Width - 2);
         _settingsPanel.Visible = !_inSensorPicker && _activeTab == 2;
         if (_settingsPanel.Visible)
-            _settingsPanel.Bounds = new Rectangle(0, panelTop, Width, panelH);
+            _settingsPanel.Bounds = new Rectangle(panelX, panelTop, panelW, panelH);
 
         _sensorPickerPanel.Visible = _inSensorPicker;
         if (_sensorPickerPanel.Visible)
-            _sensorPickerPanel.Bounds = new Rectangle(0, panelTop, Width, panelH);
+            _sensorPickerPanel.Bounds = new Rectangle(panelX, panelTop, panelW, panelH);
     }
 
     public void RefreshAutostartStatus()
@@ -699,7 +727,13 @@ public sealed class FlyoutForm : Form
             tip = "Unpin sensor";
 
         if (_toolTip.GetToolTip(this) != tip)
+        {
             _toolTip.SetToolTip(this, tip);
+            if (tip.Length == 0 && IsHandleCreated)
+            {
+                try { _toolTip.Hide(this); } catch { }
+            }
+        }
     }
 
     private void OnFormMouseDown(object? sender, MouseEventArgs e)

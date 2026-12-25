@@ -197,7 +197,7 @@ public sealed class PowerMathTests
     [Fact]
     public void AppVersion_Reflects0132()
     {
-        Assert.Equal("0.13.2", FlyoutForm.AppVersion);
+        Assert.Equal("0.13.3", FlyoutForm.AppVersion);
     }
 
     [Fact]
@@ -743,5 +743,117 @@ public sealed class PowerMathTests
             form.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, form.Width, form.Height));
             Assert.Equal(form.Width, bmp.Width);
         }
+    }
+
+    [Fact]
+    public void SettingsPanel_UsesClipChildrenOpaqueCardChildrenAndScrollsCleanly()
+    {
+        const int WS_CLIPCHILDREN = 0x02000000;
+        var cpProp = typeof(System.Windows.Forms.Control).GetProperty(
+            "CreateParams",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var wheelMethod = typeof(System.Windows.Forms.Control).GetMethod(
+            "OnMouseWheel",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+        using var settingsPanel = new SettingsPanel(new AppSettings(), false, () => { }, () => { }, () => false, _ => { })
+        {
+            Size = new System.Drawing.Size(394, 400)
+        };
+        using var pickerPanel = new SensorPickerPanel(new AppSettings(), () => [], () => { })
+        {
+            Size = new System.Drawing.Size(394, 400)
+        };
+
+        _ = settingsPanel.Handle;
+        _ = pickerPanel.Handle;
+
+        var settingsCp = (System.Windows.Forms.CreateParams)cpProp.GetValue(settingsPanel)!;
+        var pickerCp = (System.Windows.Forms.CreateParams)cpProp.GetValue(pickerPanel)!;
+        Assert.True((settingsCp.Style & WS_CLIPCHILDREN) != 0);
+        Assert.True((pickerCp.Style & WS_CLIPCHILDREN) != 0);
+
+        Assert.NotEmpty(settingsPanel.Controls);
+        foreach (System.Windows.Forms.Control child in settingsPanel.Controls)
+            Assert.Equal(AppleTheme.BgCard, child.BackColor);
+
+        int[] deltas = [-240, 240, -480, 480];
+        foreach (int delta in deltas)
+        {
+            wheelMethod.Invoke(settingsPanel, [new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.None, 0, 100, 100, delta)]);
+            using var bmp = new System.Drawing.Bitmap(settingsPanel.Width, settingsPanel.Height);
+            settingsPanel.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, settingsPanel.Width, settingsPanel.Height));
+            Assert.Equal(settingsPanel.Width, bmp.Width);
+        }
+    }
+
+    [Fact]
+    public void AppleToggleSwitch_DisablesDoubleClickAndTogglesRapidly()
+    {
+        var getStyleMethod = typeof(System.Windows.Forms.Control).GetMethod(
+            "GetStyle",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var downMethod = typeof(System.Windows.Forms.Control).GetMethod(
+            "OnMouseDown",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var upMethod = typeof(System.Windows.Forms.Control).GetMethod(
+            "OnMouseUp",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+        System.Windows.Forms.Control[] controls =
+        [
+            new AppleToggleSwitch { Size = new System.Drawing.Size(42, 24) },
+            new AppleButton(),
+            new AppleSegmentedControl(),
+            new AppleStepper(),
+            new AppleDropdown()
+        ];
+
+        try
+        {
+            foreach (var c in controls)
+            {
+                bool dblClick = (bool)getStyleMethod.Invoke(c, [System.Windows.Forms.ControlStyles.StandardDoubleClick])!;
+                Assert.False(dblClick, $"{c.GetType().Name} should disable StandardDoubleClick");
+            }
+
+            var toggle = (AppleToggleSwitch)controls[0];
+            var clickArgs = new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.Left, 1, 20, 12, 0);
+            bool[] expected = [true, false, true, false];
+            foreach (bool exp in expected)
+            {
+                downMethod.Invoke(toggle, [clickArgs]);
+                upMethod.Invoke(toggle, [clickArgs]);
+                Assert.Equal(exp, toggle.Checked);
+            }
+        }
+        finally
+        {
+            foreach (var c in controls) c.Dispose();
+        }
+
+        var snap = new TelemetrySnapshot { CpuPowerW = 145.0, CpuTempC = 72.0, TotalSystemPowerW = 185.0 };
+        var normalSettings = new AppSettings { CondensedTrayFont = false };
+        var narrowSettings = new AppSettings { CondensedTrayFont = true };
+        using var normalBmp = TrayIconRenderer.RenderPreviewBitmap(snap, normalSettings, 40, lightTaskbar: false);
+        using var narrowBmp = TrayIconRenderer.RenderPreviewBitmap(snap, narrowSettings, 40, lightTaskbar: false);
+        Assert.Equal(40, normalBmp.Width);
+        Assert.Equal(40, narrowBmp.Width);
+    }
+
+    [Fact]
+    public void AppleTheme_CreateToolTip_ConfiguresShortAutoPopAndDisposesCleanly()
+    {
+        using var tip = AppleTheme.CreateToolTip(3000);
+        Assert.Equal(3000, tip.AutoPopDelay);
+        Assert.Equal(450, tip.InitialDelay);
+        Assert.Equal(200, tip.ReshowDelay);
+
+        using var settingsPanel = new SettingsPanel(new AppSettings(), false, () => { }, () => { }, () => false, _ => { })
+        {
+            Size = new System.Drawing.Size(394, 400)
+        };
+        _ = settingsPanel.Handle;
+        settingsPanel.HideTooltips();
     }
 }

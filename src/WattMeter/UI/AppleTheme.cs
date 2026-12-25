@@ -360,6 +360,41 @@ public static class AppleTheme
         }
     }
 
+    public static ToolTip CreateToolTip(int autoPopMs = 3000)
+    {
+        int duration = Math.Max(500, autoPopMs);
+        var tip = new ToolTip
+        {
+            InitialDelay = 450,
+            ReshowDelay = 200,
+            AutoPopDelay = duration
+        };
+        var autoHideTimer = new System.Windows.Forms.Timer { Interval = duration };
+        Control? lastControl = null;
+        autoHideTimer.Tick += (_, _) =>
+        {
+            autoHideTimer.Stop();
+            if (lastControl is { IsDisposed: false, IsHandleCreated: true })
+            {
+                try { tip.Hide(lastControl); } catch { }
+            }
+            lastControl = null;
+        };
+        tip.Popup += (_, e) =>
+        {
+            lastControl = e.AssociatedControl;
+            autoHideTimer.Stop();
+            if (Application.MessageLoop && lastControl is not null)
+                autoHideTimer.Start();
+        };
+        tip.Disposed += (_, _) =>
+        {
+            autoHideTimer.Stop();
+            autoHideTimer.Dispose();
+        };
+        return tip;
+    }
+
     public static ContextMenuStrip CreateDarkMenu() => new()
     {
         Renderer = new ToolStripProfessionalRenderer(new AppleMenuColorTable()),

@@ -16,16 +16,31 @@ public sealed class SettingsPanel : Control
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool EndDeferWindowPos(IntPtr hWinPosInfo);
 
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
+
     private const uint SWP_NOZORDER = 0x0004;
     private const uint SWP_NOACTIVATE = 0x0010;
-    private const uint SWP_NOCOPYBITS = 0x0100;
+    private const uint RDW_UPDATENOW = 0x0100;
+    private const uint RDW_ALLCHILDREN = 0x0080;
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            CreateParams cp = base.CreateParams;
+            cp.Style |= 0x02000000; // WS_CLIPCHILDREN
+            return cp;
+        }
+    }
 
     private sealed record MetricChoice(TrayMetric Value, string Label, string? CustomSensorId = null)
     {
         public override string ToString() => Label;
     }
 
-    private sealed record RowInfo(string Label, int Y, int Height, bool IsLastInCard, Control? PrimaryControl);
+    private sealed record RowInfo(string Label, int Y, int Height, bool IsLastInCard, Control? PrimaryControl, string? Tooltip = null);
     private sealed record SectionHeader(string Title, int Y);
 
     private static readonly MetricChoice[] MetricChoices =
@@ -80,6 +95,8 @@ public sealed class SettingsPanel : Control
     private readonly AppleStepper _restStepper;
 
     private readonly OverlayScrollbar _scrollbar = new();
+    private readonly ToolTip _toolTip = AppleTheme.CreateToolTip(3000);
+    private string _activeRowTooltip = "";
     private readonly List<(RectangleF Rect, int RowCount)> _cards = [];
     private readonly List<RowInfo> _rows = [];
     private readonly List<SectionHeader> _headers = [];
@@ -135,7 +152,7 @@ public sealed class SettingsPanel : Control
             SaveAndNotify();
         };
 
-        _condensedFontToggle = new AppleToggleSwitch { AccessibleName = "Condensed tray font" };
+        _condensedFontToggle = new AppleToggleSwitch { AccessibleName = "Use narrow condensed digits in tray icon" };
         _condensedFontToggle.CheckedChanged += (_, _) =>
         {
             if (_loading) return;
@@ -236,6 +253,17 @@ public sealed class SettingsPanel : Control
             _manageSensorsBtn, _pollSeg, _unitSeg, _smoothToggle,
             _autostartToggle, _efficiencyStepper, _autoRestToggle, _restStepper
         ]);
+        foreach (Control child in Controls)
+            child.BackColor = AppleTheme.BgCard;
+
+        _toolTip.SetToolTip(_hideUnitsToggle, "Hide W and ° suffixes in the tray icon for larger digits");
+        _toolTip.SetToolTip(_transparentToggle, "Remove the dark tile behind the tray icon so numbers fill the full icon");
+        _toolTip.SetToolTip(_condensedFontToggle, "Use a tall, narrow font so 3-digit tray numbers (e.g. 145W) stay easier to read");
+        _toolTip.SetToolTip(_microBarToggle, "Show a thin CPU temp or battery bar along the bottom edge when showing only one tray value");
+        _toolTip.SetToolTip(_smoothToggle, "Apply a 3-sample exponential moving average to reduce sensor jitter");
+        _toolTip.SetToolTip(_efficiencyStepper, "AC adapter efficiency used when estimating wall power draw");
+        _toolTip.SetToolTip(_autoRestToggle, "Estimate non-CPU/GPU platform draw automatically (8W laptop / 25W desktop)");
+        _toolTip.SetToolTip(_restStepper, "Manual non-CPU/GPU platform base draw (display, RAM, SSD, fans, motherboard)");
 
         RefreshFromSettings();
     }
@@ -245,21 +273,21 @@ public sealed class SettingsPanel : Control
     public void UpdatePreviewSnapshot(TelemetrySnapshot? snap)
     {
         _previewSnap = snap;
-        if (Visible)
-        {
-            EnsurePreviewBitmaps();
-            Invalidate();
-        }
+        if (Visible && EnsurePreviewBitmaps())
+            Invalidate(Rectangle.Ceiling(_previewAreaRect));
     }
 
     private void InvalidatePreview()
     {
         _previewCacheKey = 0;
         if (Visible)
+        {
             EnsurePreviewBitmaps();
+            Invalidate(Rectangle.Ceiling(_previewAreaRect));
+        }
     }
 
-    private void EnsurePreviewBitmaps()
+    private bool EnsurePreviewBitmaps()
     {
         TelemetrySnapshot snap = _previewSnap ?? SamplePreviewSnapshot;
         int key = HashCode.Combine(
@@ -273,7 +301,7 @@ public sealed class SettingsPanel : Control
             snap.TotalSystemPowerW.HasValue ? (int)Math.Round(snap.TotalSystemPowerW.Value) : -1);
 
         if (_previewDark is not null && _previewLight is not null && key == _previewCacheKey)
-            return;
+            return false;
 
         _previewDark?.Dispose();
         _previewLight?.Dispose();
@@ -281,6 +309,7 @@ public sealed class SettingsPanel : Control
         _previewDark = TrayIconRenderer.RenderPreviewBitmap(snap, _settings, sz, lightTaskbar: false);
         _previewLight = TrayIconRenderer.RenderPreviewBitmap(snap, _settings, sz, lightTaskbar: true);
         _previewCacheKey = key;
+        return true;
     }
 
     public void RefreshFromSettings()
@@ -408,27 +437,56 @@ public sealed class SettingsPanel : Control
         LayoutRows();
     }
 
+    public void HideTooltips()
+    {
+        if (_activeRowTooltip.Length > 0)
+        {
+            _activeRowTooltip = "";
+            _toolTip.SetToolTip(this, "");
+        }
+        if (!IsHandleCreated) return;
+        try { _toolTip.Hide(this); } catch { }
+        foreach (Control c in Controls)
+        {
+            if (c.IsHandleCreated)
+            {
+                try { _toolTip.Hide(c); } catch { }
+            }
+        }
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        if (!Visible)
+            HideTooltips();
+    }
+
+    private void CommitScroll()
+    {
+        HideTooltips();
+        LayoutRows(invalidateEdgeChildren: true);
+        Invalidate(false);
+        if (Visible && IsHandleCreated && Application.MessageLoop)
+            RedrawWindow(Handle, IntPtr.Zero, IntPtr.Zero, RDW_UPDATENOW | RDW_ALLCHILDREN);
+    }
+
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         base.OnMouseWheel(e);
         if (_scrollbar.HandleWheel(e.Delta, 48, Height, ScaleFactor))
-        {
-            LayoutRows();
-            Invalidate();
-        }
+            CommitScroll();
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
+        HideTooltips();
         Focus();
         if (e.Button != MouseButtons.Left) return;
 
         if (_scrollbar.HandleMouseDown(e.Location, Width, Height, ScaleFactor, this))
-        {
-            LayoutRows();
-            Invalidate();
-        }
+            CommitScroll();
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -436,8 +494,42 @@ public sealed class SettingsPanel : Control
         base.OnMouseMove(e);
         if (_scrollbar.HandleMouseMove(e.Location, Height, ScaleFactor))
         {
-            LayoutRows();
-            Invalidate();
+            CommitScroll();
+            return;
+        }
+
+        string tip = "";
+        foreach (var row in _rows)
+        {
+            int sy = row.Y - _scrollbar.ScrollY;
+            if (e.Y >= sy && e.Y < sy + row.Height)
+            {
+                tip = row.Tooltip ?? "";
+                break;
+            }
+        }
+        if (tip != _activeRowTooltip)
+        {
+            _activeRowTooltip = tip;
+            _toolTip.SetToolTip(this, tip);
+            if (tip.Length == 0 && IsHandleCreated)
+            {
+                try { _toolTip.Hide(this); } catch { }
+            }
+        }
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        if (_activeRowTooltip.Length > 0)
+        {
+            _activeRowTooltip = "";
+            _toolTip.SetToolTip(this, "");
+        }
+        if (IsHandleCreated)
+        {
+            try { _toolTip.Hide(this); } catch { }
         }
     }
 
@@ -448,7 +540,7 @@ public sealed class SettingsPanel : Control
             Invalidate();
     }
 
-    private void LayoutRows()
+    private void LayoutRows(bool invalidateEdgeChildren = false)
     {
         if (Width <= 20) return;
 
@@ -502,11 +594,11 @@ public sealed class SettingsPanel : Control
             y += cardGap;
         }
 
-        void AddRow(string label, Control ctrl, int ctrlW, int ctrlHeight, bool isLast = false)
+        void AddRow(string label, Control ctrl, int ctrlW, int ctrlHeight, bool isLast = false, string? tooltip = null)
         {
             int cy = y - _scrollbar.ScrollY + (rowH - ctrlHeight) / 2;
             pendingBounds.Add((ctrl, new Rectangle(rightEdge - ctrlW, cy, ctrlW, ctrlHeight)));
-            _rows.Add(new RowInfo(label, y, rowH, isLast, ctrl));
+            _rows.Add(new RowInfo(label, y, rowH, isLast, ctrl, tooltip));
             y += rowH;
         }
 
@@ -514,10 +606,10 @@ public sealed class SettingsPanel : Control
         {
             AddRow("Top tray line", _topDrop, dropW, ctrlH);
             AddRow("Bottom tray line", _bottomDrop, dropW, ctrlH);
-            AddRow("Hide tray units", _hideUnitsToggle, toggleW, toggleH);
-            AddRow("Transparent tray", _transparentToggle, toggleW, toggleH);
-            AddRow("Condensed font", _condensedFontToggle, toggleW, toggleH);
-            AddRow("Single-value bar", _microBarToggle, toggleW, toggleH, isLast: true);
+            AddRow("Hide tray units", _hideUnitsToggle, toggleW, toggleH, tooltip: "Hide W and ° suffixes in the tray icon for larger digits");
+            AddRow("Transparent tray", _transparentToggle, toggleW, toggleH, tooltip: "Remove the dark tile behind the tray icon so numbers fill the full icon");
+            AddRow("Narrow tray digits", _condensedFontToggle, toggleW, toggleH, tooltip: "Use a tall, narrow font so 3-digit tray numbers (e.g. 145W) stay easier to read");
+            AddRow("Single-value bar", _microBarToggle, toggleW, toggleH, isLast: true, tooltip: "Show a thin CPU temp or battery bar along the bottom edge when showing only one tray value");
         });
 
         AddCard("TELEMETRY", hasPreview: false, () =>
@@ -525,40 +617,57 @@ public sealed class SettingsPanel : Control
             AddRow("System sensors", _manageSensorsBtn, manageW, ctrlH);
             AddRow("Poll interval", _pollSeg, segPollW, ctrlH);
             AddRow("Temperature unit", _unitSeg, segUnitW, ctrlH);
-            AddRow("Smooth readings (EMA)", _smoothToggle, toggleW, toggleH, isLast: true);
+            AddRow("Smooth readings (EMA)", _smoothToggle, toggleW, toggleH, isLast: true, tooltip: "Apply a 3-sample exponential moving average to reduce sensor jitter");
         });
 
         AddCard("POWER & SYSTEM", hasPreview: false, () =>
         {
             AddRow("Start with Windows", _autostartToggle, toggleW, toggleH);
-            AddRow("Adapter efficiency", _efficiencyStepper, stepperW, ctrlH);
+            AddRow("Adapter efficiency", _efficiencyStepper, stepperW, ctrlH, tooltip: "AC adapter efficiency used when estimating wall power draw");
             bool autoRest = _autoRestToggle.Checked;
-            AddRow("Auto base power", _autoRestToggle, toggleW, toggleH, isLast: autoRest);
+            AddRow("Auto base power", _autoRestToggle, toggleW, toggleH, isLast: autoRest, tooltip: "Estimate non-CPU/GPU platform draw automatically (8W laptop / 25W desktop)");
             _restStepper.Visible = !autoRest;
             if (!autoRest)
-                AddRow("Base power", _restStepper, stepperW, ctrlH, isLast: true);
+                AddRow("Base power", _restStepper, stepperW, ctrlH, isLast: true, tooltip: "Manual non-CPU/GPU platform base draw (display, RAM, SSD, fans, motherboard)");
         });
 
-        ApplyBoundsBatched(pendingBounds);
+        ApplyBoundsBatched(pendingBounds, invalidateEdgeChildren);
     }
 
-    private void ApplyBoundsBatched(List<(Control Ctrl, Rectangle Bounds)> pendingBounds)
+    private void ApplyBoundsBatched(List<(Control Ctrl, Rectangle Bounds)> pendingBounds, bool invalidateEdgeChildren)
     {
-        if (pendingBounds.Count == 0) return;
-
-        if (Application.MessageLoop && IsHandleCreated && pendingBounds.All(p => p.Ctrl.IsHandleCreated))
+        var changed = new List<(Control Ctrl, Rectangle Bounds, bool TouchesEdge)>(pendingBounds.Count);
+        foreach (var (ctrl, b) in pendingBounds)
         {
-            IntPtr hdwp = BeginDeferWindowPos(pendingBounds.Count);
+            Rectangle prev = ctrl.Bounds;
+            if (prev == b) continue;
+            bool touchesEdge = prev.Top < 0 || prev.Bottom > Height || b.Top < 0 || b.Bottom > Height;
+            changed.Add((ctrl, b, touchesEdge));
+        }
+
+        if (changed.Count == 0) return;
+
+        if (Application.MessageLoop && IsHandleCreated && changed.All(p => p.Ctrl.IsHandleCreated))
+        {
+            IntPtr hdwp = BeginDeferWindowPos(changed.Count);
             if (hdwp != IntPtr.Zero)
             {
-                foreach (var (ctrl, b) in pendingBounds)
+                foreach (var (ctrl, b, _) in changed)
                 {
                     if (hdwp == IntPtr.Zero) break;
-                    hdwp = DeferWindowPos(hdwp, ctrl.Handle, IntPtr.Zero, b.X, b.Y, b.Width, b.Height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+                    hdwp = DeferWindowPos(hdwp, ctrl.Handle, IntPtr.Zero, b.X, b.Y, b.Width, b.Height, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
                 if (hdwp != IntPtr.Zero)
                 {
                     EndDeferWindowPos(hdwp);
+                    if (invalidateEdgeChildren)
+                    {
+                        foreach (var (ctrl, _, touchesEdge) in changed)
+                        {
+                            if (touchesEdge)
+                                ctrl.Invalidate();
+                        }
+                    }
                     return;
                 }
             }
@@ -567,12 +676,21 @@ public sealed class SettingsPanel : Control
         SuspendLayout();
         try
         {
-            foreach (var (ctrl, b) in pendingBounds)
+            foreach (var (ctrl, b, _) in changed)
                 ctrl.Bounds = b;
         }
         finally
         {
             ResumeLayout(false);
+        }
+
+        if (invalidateEdgeChildren)
+        {
+            foreach (var (ctrl, _, touchesEdge) in changed)
+            {
+                if (touchesEdge)
+                    ctrl.Invalidate();
+            }
         }
     }
 
@@ -700,6 +818,7 @@ public sealed class SettingsPanel : Control
     {
         if (disposing)
         {
+            _toolTip.Dispose();
             _previewDark?.Dispose();
             _previewDark = null;
             _previewLight?.Dispose();

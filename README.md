@@ -1,6 +1,6 @@
 # WattMeter
 
-[![Version](https://img.shields.io/badge/version-v0.13.2-blue.svg)](https://github.com/Kwiebe-Kwibus/WattMeter/releases/tag/v0.13.2)
+[![Version](https://img.shields.io/badge/version-v0.13.3-blue.svg)](https://github.com/Kwiebe-Kwibus/WattMeter/releases/tag/v0.13.3)
 [![Author](https://img.shields.io/badge/author-Kwiebe--Kwibus-e6202d.svg)](https://github.com/Kwiebe-Kwibus)
 [![Windows](https://img.shields.io/badge/Windows-x64-0078D6.svg)](https://github.com/Kwiebe-Kwibus/WattMeter/releases)
 
@@ -24,7 +24,7 @@ Windows system tray utility that shows live CPU, GPU, battery, wall power draw, 
 
 ## Features
 
-- Two-line or single-value tray icon showing live wattage, temperature, battery %, or any pinned sensor, with optional condensed font and single-value status bar, colored by thermal and charging state.
+- Two-line or single-value tray icon showing live wattage, temperature, battery %, or any pinned sensor, with optional narrow tray digits and single-value status bar, colored by thermal and charging state.
 - Hover tooltip with a quick breakdown of CPU, GPU, battery, and wall draw.
 - Three-tab Win11 Acrylic-styled flyout (`Power`, `Sensors`, and `Settings`) with VSync-paced animations:
   - `Power` promotes Wall / System Power to a top hero card with rounded power-share bar, followed by CPU package (`W`, `°C`/`°F`), iGPU, dGPU (when present), and Battery (`-W`/`+W`, `%`, voltage, ETA), with tabular digits, live-dot sparklines, hover scrubbing, and session `Min / Avg / Max`.

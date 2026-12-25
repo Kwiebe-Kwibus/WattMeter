@@ -24,7 +24,7 @@ public sealed class TrayIconRenderer : IDisposable
         int MicroBarArgb);
 
     private static readonly int[] IconSizes = [16, 20, 24, 32];
-    private static readonly bool HasBahnschrift = CheckFontInstalled("Bahnschrift");
+    private static readonly string? CondensedFontFamilyName = ResolveCondensedFontFamily();
 
     [ThreadStatic] private static FontFamily? t_segoeFamily;
     [ThreadStatic] private static FontFamily? t_condensedFamily;
@@ -40,25 +40,33 @@ public sealed class TrayIconRenderer : IDisposable
         try { SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged; } catch { }
     }
 
-    private static bool CheckFontInstalled(string familyName)
+    private static string? ResolveCondensedFontFamily()
     {
+        string[] candidates =
+        [
+            "Bahnschrift SemiBold Condensed",
+            "Bahnschrift Condensed",
+            "Arial Narrow",
+            "Bahnschrift"
+        ];
         try
         {
             using var fonts = new InstalledFontCollection();
-            foreach (var f in fonts.Families)
+            var installed = new HashSet<string>(fonts.Families.Select(f => f.Name), StringComparer.OrdinalIgnoreCase);
+            foreach (string name in candidates)
             {
-                if (f.Name.Equals(familyName, StringComparison.OrdinalIgnoreCase))
-                    return true;
+                if (installed.Contains(name))
+                    return name;
             }
         }
         catch { }
-        return false;
+        return null;
     }
 
     private static FontFamily GetIconFontFamily(bool condensed)
     {
-        if (condensed && HasBahnschrift)
-            return t_condensedFamily ??= new FontFamily("Bahnschrift");
+        if (condensed && CondensedFontFamilyName is not null)
+            return t_condensedFamily ??= new FontFamily(CondensedFontFamilyName);
         return t_segoeFamily ??= new FontFamily("Segoe UI");
     }
 
@@ -341,7 +349,12 @@ public sealed class TrayIconRenderer : IDisposable
         FontFamily family = GetIconFontFamily(condensedFont);
         StringFormat sf = GetIconStringFormat();
 
-        path.AddString(text, family, (int)FontStyle.Bold, 100f, PointF.Empty, sf);
+        int fontStyle = condensedFont
+            && CondensedFontFamilyName is not null
+            && CondensedFontFamilyName.Contains("SemiBold", StringComparison.OrdinalIgnoreCase)
+            ? (int)FontStyle.Regular
+            : (int)FontStyle.Bold;
+        path.AddString(text, family, fontStyle, 100f, PointF.Empty, sf);
         RectangleF inkBounds = path.GetBounds();
         if (inkBounds.Width <= 0.1f || inkBounds.Height <= 0.1f)
             return RectangleF.Empty;
@@ -349,11 +362,11 @@ public sealed class TrayIconRenderer : IDisposable
         float scaleY = targetBox.Height / inkBounds.Height;
         float fitScale = Math.Min(targetBox.Width / inkBounds.Width, scaleY);
         float scaleX = fitScale;
-        if (condensedFont && text.Length >= 3)
+        if (condensedFont && text.Length >= 3 && fitScale < scaleY)
         {
             // Keep 3-4 character desktop loads tall by mildly compressing width when needed.
-            scaleY = Math.Min(scaleY, fitScale * 1.24f);
-            scaleX = Math.Min(targetBox.Width / inkBounds.Width, scaleY * 0.86f);
+            scaleY = Math.Min(scaleY, fitScale * 1.18f);
+            scaleX = Math.Min(targetBox.Width / inkBounds.Width, scaleY * 0.88f);
         }
         else
         {

@@ -62,6 +62,16 @@ public sealed class SensorPickerPanel : Control
     public bool FilterBoxFocused => _filterBox.Focused;
     public void ClearFilterFocus() => _listControl.Focus();
 
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            CreateParams cp = base.CreateParams;
+            cp.Style |= 0x02000000; // WS_CLIPCHILDREN
+            return cp;
+        }
+    }
+
     public SensorPickerPanel(
         AppSettings settings,
         Func<IReadOnlyList<DiscoveredSensorInfo>> discover,
