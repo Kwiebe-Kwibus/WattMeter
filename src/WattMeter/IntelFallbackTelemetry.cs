@@ -78,14 +78,15 @@ internal sealed class IntelMsrReader : IDisposable
                         if (_msr.ReadMsr(MsrPkgEnergyStatus, out ulong p1))
                         {
                             uint curr = (uint)(p1 & 0xFFFFFFFF);
-                            pkgPowerW = ComputeWrappedEnergyWatts(_prevPkgEnergy.Value, curr, _energyUnitJoules.Value, dt);
+                            pkgPowerW = ComputeSafeEnergyWatts(_prevPkgEnergy.Value, curr, _energyUnitJoules.Value, dt, maxRealisticWatts: 1000.0);
                             _prevPkgEnergy = curr;
                         }
 
-                        if (_msr.ReadMsr(MsrPp1EnergyStatus, out ulong g1) && _prevPp1Energy.HasValue)
+                        if (_msr.ReadMsr(MsrPp1EnergyStatus, out ulong g1))
                         {
                             uint curr = (uint)(g1 & 0xFFFFFFFF);
-                            pp1PowerW = ComputeWrappedEnergyWatts(_prevPp1Energy.Value, curr, _energyUnitJoules.Value, dt);
+                            if (_prevPp1Energy.HasValue)
+                                pp1PowerW = ComputeSafeEnergyWatts(_prevPp1Energy.Value, curr, _energyUnitJoules.Value, dt, maxRealisticWatts: 500.0);
                             _prevPp1Energy = curr;
                         }
 
@@ -106,6 +107,23 @@ internal sealed class IntelMsrReader : IDisposable
     {
         uint deltaTicks = unchecked(currRaw - prevRaw);
         return deltaTicks * energyUnitJoules / deltaSeconds;
+    }
+
+    internal static double? ComputeSafeEnergyWatts(
+        uint prevRaw,
+        uint currRaw,
+        double energyUnitJoules,
+        double deltaSeconds,
+        double maxRealisticWatts = 1000.0)
+    {
+        if (deltaSeconds <= 0.05 || deltaSeconds > 30.0)
+            return null;
+
+        double watts = ComputeWrappedEnergyWatts(prevRaw, currRaw, energyUnitJoules, deltaSeconds);
+        if (double.IsNaN(watts) || double.IsInfinity(watts) || watts < 0.0 || watts > maxRealisticWatts)
+            return null;
+
+        return watts;
     }
 
     public void Dispose()
@@ -259,30 +277,25 @@ internal sealed class IntelIgclReader : IDisposable
             var tel = new ctl_power_telemetry_t { Size = (uint)Marshal.SizeOf<ctl_power_telemetry_t>(), Version = 1 };
             if (ctlPowerTelemetryGet(_deviceHandle, ref tel) != 0) return false;
 
-            if (tel.gpuCurrentTemperature.bSupported)
-            {
-                double temp = tel.gpuCurrentTemperature.type == 5
-                    ? tel.gpuCurrentTemperature.value.datadouble
-                    : tel.gpuCurrentTemperature.value.datafloat;
-                if (temp is > 0 and < 150) gpuTempC = temp;
-            }
+            double? rawTemp = ReadItemValue(in tel.gpuCurrentTemperature);
+            if (rawTemp is > 0 and < 150)
+                gpuTempC = rawTemp;
 
-            if (tel.gpuEnergyCounter.bSupported && tel.timeStamp.bSupported)
+            double? currE = ReadItemValue(in tel.gpuEnergyCounter);
+            double? currT = ReadItemValue(in tel.timeStamp);
+            if (currE.HasValue && currT.HasValue)
             {
-                double currE = tel.gpuEnergyCounter.value.datadouble;
-                double currT = tel.timeStamp.value.datadouble;
-
                 if (_prevEnergyJ.HasValue && _prevTimeS.HasValue)
                 {
-                    double dt = currT - _prevTimeS.Value;
-                    if (dt > 0.05 && currE >= _prevEnergyJ.Value)
+                    double dt = currT.Value - _prevTimeS.Value;
+                    if (dt > 0.05 && dt <= 30.0 && currE.Value >= _prevEnergyJ.Value)
                     {
-                        double watts = (currE - _prevEnergyJ.Value) / dt;
+                        double watts = (currE.Value - _prevEnergyJ.Value) / dt;
                         if (watts is >= 0 and < 500) gpuPowerW = watts;
                     }
                 }
-                _prevEnergyJ = currE;
-                _prevTimeS = currT;
+                _prevEnergyJ = currE.Value;
+                _prevTimeS = currT.Value;
             }
 
             return gpuPowerW.HasValue || gpuTempC.HasValue;
@@ -291,6 +304,27 @@ internal sealed class IntelIgclReader : IDisposable
         {
             return false;
         }
+    }
+
+    private static double? ReadItemValue(in ctl_oc_telemetry_item_t item) =>
+        item.bSupported
+            ? DecodeTelemetryValue(item.type, item.value.data32, item.value.datau64, item.value.data64, item.value.datafloat, item.value.datadouble)
+            : null;
+
+    internal static double? DecodeTelemetryValue(int dataType, uint data32, ulong datau64, long data64, float datafloat, double datadouble)
+    {
+        // ctl_data_type_t from igcl_api.h: 4=INT32, 5=UINT32, 6=INT64, 7=UINT64, 8=FLOAT, 9=DOUBLE.
+        double? val = dataType switch
+        {
+            4 => unchecked((int)data32),
+            5 => data32,
+            6 => data64,
+            7 => datau64,
+            8 => datafloat,
+            9 => datadouble,
+            _ => null
+        };
+        return val.HasValue && !double.IsNaN(val.Value) && !double.IsInfinity(val.Value) ? val : null;
     }
 
     public void Dispose()

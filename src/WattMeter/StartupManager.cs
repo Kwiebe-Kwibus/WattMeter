@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Security;
+using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 
@@ -8,27 +9,104 @@ namespace WattMeter;
 public static class StartupManager
 {
     private const string TaskName = "WattMeter";
+    private static volatile bool _cachedAutostart;
+    private static volatile bool _cacheInitialized;
 
-    public static bool IsSilentAutostartEnabled()
+    public static bool GetCachedAutostartEnabled() => _cachedAutostart;
+
+    public static bool RefreshAutostartCache()
     {
+        bool enabled = IsSilentAutostartEnabled();
+        _cacheInitialized = true;
+        return enabled;
+    }
+
+    public static bool IsCacheInitialized => _cacheInitialized;
+
+    internal static bool IsCurrentProcessAdmin()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+    }
+
+    internal static string CreatePrivilegedTempDir()
+    {
+        string baseDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            "WattMeter",
+            "tmp");
+        string runDir = Path.Combine(baseDir, Guid.NewGuid().ToString("N"));
+
+        var security = new DirectorySecurity();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        var flags = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+        security.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+            FileSystemRights.FullControl,
+            flags,
+            PropagationFlags.None,
+            AccessControlType.Allow));
+        security.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+            FileSystemRights.FullControl,
+            flags,
+            PropagationFlags.None,
+            AccessControlType.Allow));
+
+        Directory.CreateDirectory(baseDir);
+        FileSystemAclExtensions.CreateDirectory(security, runDir);
+        return runDir;
+    }
+
+    private static bool RunSchtasks(string arguments, int timeoutMs, out int exitCode, out string stdout, out string stderr)
+    {
+        exitCode = -1;
+        stdout = string.Empty;
+        stderr = string.Empty;
+
         try
         {
             using var proc = Process.Start(new ProcessStartInfo
             {
                 FileName = "schtasks.exe",
-                Arguments = $"/Query /TN \"{TaskName}\"",
+                Arguments = arguments,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 CreateNoWindow = true
             });
-            proc?.WaitForExit(3000);
-            return proc?.ExitCode == 0;
+            if (proc is null) return false;
+
+            Task<string> outTask = proc.StandardOutput.ReadToEndAsync();
+            Task<string> errTask = proc.StandardError.ReadToEndAsync();
+
+            if (!proc.WaitForExit(timeoutMs))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                return false;
+            }
+
+            Task.WaitAll([outTask, errTask], 1000);
+            stdout = outTask.IsCompletedSuccessfully ? outTask.Result : string.Empty;
+            stderr = errTask.IsCompletedSuccessfully ? errTask.Result : string.Empty;
+            exitCode = proc.ExitCode;
+            return true;
         }
         catch
         {
             return false;
         }
+    }
+
+    public static bool IsSilentAutostartEnabled()
+    {
+        if (!RunSchtasks($"/Query /TN \"{TaskName}\"", 3000, out int exitCode, out _, out _))
+            return _cachedAutostart;
+
+        bool enabled = exitCode == 0;
+        _cachedAutostart = enabled;
+        _cacheInitialized = true;
+        return enabled;
     }
 
     public static void RefreshExistingTaskIfNeeded(bool isElevated)
@@ -37,33 +115,25 @@ public static class StartupManager
         string? exePath = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(exePath)) return;
 
-        try
+        if (!RunSchtasks($"/Query /TN \"{TaskName}\" /XML", 3000, out int exitCode, out string xml, out _))
+            return;
+
+        bool exists = exitCode == 0;
+        _cachedAutostart = exists;
+        _cacheInitialized = true;
+        if (!exists) return;
+
+        string escapedExe = SecurityElement.Escape(exePath) ?? exePath;
+        bool hasCurrentExe = xml.Contains(exePath, StringComparison.OrdinalIgnoreCase)
+                          || xml.Contains(escapedExe, StringComparison.OrdinalIgnoreCase);
+        bool allowsBattery = xml.Contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>", StringComparison.OrdinalIgnoreCase)
+                          && xml.Contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>", StringComparison.OrdinalIgnoreCase);
+        bool noTimeLimit = xml.Contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", StringComparison.OrdinalIgnoreCase);
+
+        if (!hasCurrentExe || !allowsBattery || !noTimeLimit)
         {
-            using var proc = Process.Start(new ProcessStartInfo
-            {
-                FileName = "schtasks.exe",
-                Arguments = $"/Query /TN \"{TaskName}\" /XML",
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true
-            });
-            if (proc is null) return;
-            string xml = proc.StandardOutput.ReadToEnd();
-            proc.WaitForExit(3000);
-            if (proc.ExitCode != 0) return;
-
-            bool hasCurrentExe = xml.Contains(exePath, StringComparison.OrdinalIgnoreCase);
-            bool allowsBattery = xml.Contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>", StringComparison.OrdinalIgnoreCase)
-                              && xml.Contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>", StringComparison.OrdinalIgnoreCase);
-            bool noTimeLimit = xml.Contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", StringComparison.OrdinalIgnoreCase);
-
-            if (!hasCurrentExe || !allowsBattery || !noTimeLimit)
-            {
-                SetSilentAutostart(true, out _);
-            }
+            SetSilentAutostart(true, out _);
         }
-        catch { }
     }
 
     internal static string BuildTaskXml(string userId, string exePath)
@@ -114,6 +184,12 @@ public static class StartupManager
     public static bool SetSilentAutostart(bool enable, out string error)
     {
         error = string.Empty;
+        if (!IsCurrentProcessAdmin())
+        {
+            error = "Administrator privileges are required to update the scheduled startup task.";
+            return false;
+        }
+
         string? exePath = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(exePath))
         {
@@ -121,14 +197,15 @@ public static class StartupManager
             return false;
         }
 
-        string? tempXml = null;
+        string? privDir = null;
         try
         {
             string args;
             if (enable)
             {
                 string userId = WindowsIdentity.GetCurrent().Name;
-                tempXml = Path.Combine(Path.GetTempPath(), $"WattMeter-task-{Environment.ProcessId}.xml");
+                privDir = CreatePrivilegedTempDir();
+                string tempXml = Path.Combine(privDir, "task.xml");
                 File.WriteAllText(tempXml, BuildTaskXml(userId, exePath), Encoding.Unicode);
                 args = $"/Create /TN \"{TaskName}\" /XML \"{tempXml}\" /F";
             }
@@ -137,29 +214,21 @@ public static class StartupManager
                 args = $"/Delete /TN \"{TaskName}\" /F";
             }
 
-            using var proc = Process.Start(new ProcessStartInfo
+            if (!RunSchtasks(args, 5000, out int exitCode, out _, out string stderr))
             {
-                FileName = "schtasks.exe",
-                Arguments = args,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true
-            });
-            if (proc is null)
-            {
-                error = "Failed to launch schtasks.exe.";
+                error = "Failed to launch or finish schtasks.exe.";
                 return false;
             }
-            string stderr = proc.StandardError.ReadToEnd();
-            proc.WaitForExit(5000);
-            if (proc.ExitCode != 0)
+            if (exitCode != 0)
             {
                 error = string.IsNullOrWhiteSpace(stderr)
                     ? "Administrator privileges are required to update the scheduled startup task."
                     : stderr.Trim();
                 return false;
             }
+
+            _cachedAutostart = enable;
+            _cacheInitialized = true;
             return true;
         }
         catch (Exception ex)
@@ -169,22 +238,10 @@ public static class StartupManager
         }
         finally
         {
-            if (tempXml is not null)
+            if (privDir is not null)
             {
-                try { if (File.Exists(tempXml)) File.Delete(tempXml); } catch { }
+                try { if (Directory.Exists(privDir)) Directory.Delete(privDir, recursive: true); } catch { }
             }
         }
-    }
-
-    public static void OpenSettingsFile(AppSettings settings)
-    {
-        if (!File.Exists(AppSettings.SettingsPath))
-            settings.Save();
-
-        Process.Start(new ProcessStartInfo
-        {
-            FileName = AppSettings.SettingsPath,
-            UseShellExecute = true
-        });
     }
 }

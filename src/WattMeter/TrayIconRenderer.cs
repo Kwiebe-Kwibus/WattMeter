@@ -20,15 +20,37 @@ public sealed class TrayIconRenderer : IDisposable
         bool LightTaskbar);
 
     private static readonly int[] IconSizes = [16, 20, 24, 32];
+    private static readonly FontFamily IconFontFamily = new("Segoe UI");
+    private static readonly StringFormat IconStringFormat = new(StringFormat.GenericTypographic) { FormatFlags = StringFormatFlags.NoWrap };
     private Icon? _currentIcon;
     private RenderKey? _lastKey;
+    private bool _lightTaskbar;
+
+    public TrayIconRenderer()
+    {
+        _lightTaskbar = IsSystemTaskbarLight();
+        try { SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged; } catch { }
+    }
+
+    private void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
+    {
+        if (e.Category is UserPreferenceCategory.General or UserPreferenceCategory.Color or UserPreferenceCategory.VisualStyle)
+            _lightTaskbar = IsSystemTaskbarLight();
+    }
 
     public Icon Render(TelemetrySnapshot snap, AppSettings settings)
+    {
+        Icon icon = Render(snap, settings, out Icon? previousIcon);
+        previousIcon?.Dispose();
+        return icon;
+    }
+
+    public Icon Render(TelemetrySnapshot snap, AppSettings settings, out Icon? previousIcon)
     {
         (TrayMetric topMetric, TrayMetric bottomMetric) = settings.GetEffectiveTrayMetrics();
         (string topText, Color topColor) = FormatMetric(snap, settings, topMetric, settings.HideTrayUnits, settings.TrayTopCustomSensorId);
         (string bottomText, Color bottomColor) = FormatMetric(snap, settings, bottomMetric, settings.HideTrayUnits, settings.TrayBottomCustomSensorId);
-        bool lightTaskbar = IsSystemTaskbarLight();
+        bool lightTaskbar = _lightTaskbar;
         Color borderColor = GetAccentBorder(snap);
 
         if (settings.TransparentTrayIcon && lightTaskbar)
@@ -50,7 +72,10 @@ public sealed class TrayIconRenderer : IDisposable
             lightTaskbar);
 
         if (_currentIcon is not null && _lastKey == key)
+        {
+            previousIcon = null;
             return _currentIcon;
+        }
 
         Icon newIcon = BuildMultiSizeIcon(
             topMetric, bottomMetric,
@@ -60,7 +85,7 @@ public sealed class TrayIconRenderer : IDisposable
             settings.TransparentTrayIcon,
             lightTaskbar);
 
-        _currentIcon?.Dispose();
+        previousIcon = _currentIcon;
         _currentIcon = newIcon;
         _lastKey = key;
         return newIcon;
@@ -147,7 +172,7 @@ public sealed class TrayIconRenderer : IDisposable
         {
             using var bgBrush = new SolidBrush(Color.FromArgb(245, AppleTheme.BgSurface));
             using var borderPen = new Pen(borderColor, Math.Max(1f, size / 24f));
-            using var path = CreateRoundedRect(new RectangleF(0.5f, 0.5f, size - 1f, size - 1f), size * 0.16f);
+            using var path = AppleTheme.RoundedRect(new RectangleF(0.5f, 0.5f, size - 1f, size - 1f), size * 0.16f);
             g.FillPath(bgBrush, path);
             g.DrawPath(borderPen, path);
         }
@@ -205,11 +230,9 @@ public sealed class TrayIconRenderer : IDisposable
             return RectangleF.Empty;
 
         using var path = new GraphicsPath();
-        using var family = new FontFamily("Segoe UI");
-        using var sf = new StringFormat(StringFormat.GenericTypographic) { FormatFlags = StringFormatFlags.NoWrap };
 
         // Render at high reference em-size first, then uniformly scale actual inked pixels to fill targetBox.
-        path.AddString(text, family, (int)FontStyle.Bold, 100f, PointF.Empty, sf);
+        path.AddString(text, IconFontFamily, (int)FontStyle.Bold, 100f, PointF.Empty, IconStringFormat);
         RectangleF inkBounds = path.GetBounds();
         if (inkBounds.Width <= 0.1f || inkBounds.Height <= 0.1f)
             return RectangleF.Empty;
@@ -252,8 +275,8 @@ public sealed class TrayIconRenderer : IDisposable
             TrayMetric.GpuWatts => FormatWatts(snap.DgpuPowerW ?? snap.IgpuPowerW, AppleTheme.AccentPurple, hideUnits),
             TrayMetric.IgpuWatts => FormatWatts(snap.IgpuPowerW, AppleTheme.TextMuted, hideUnits),
             TrayMetric.DgpuWatts => FormatWatts(snap.DgpuPowerW, AppleTheme.AccentPurple, hideUnits),
-            TrayMetric.CpuTemp => FormatTemp(snap.CpuTempC, settings.UseFahrenheit, snap, hideUnits),
-            TrayMetric.GpuTemp => FormatTemp(snap.DgpuTempC ?? snap.IgpuTempC, settings.UseFahrenheit, snap, hideUnits),
+            TrayMetric.CpuTemp => FormatTemp(snap.CpuTempC, settings.UseFahrenheit, snap, hideUnits, allowBatteryFallback: true),
+            TrayMetric.GpuTemp => FormatTemp(snap.DgpuTempC ?? snap.IgpuTempC, settings.UseFahrenheit, snap, hideUnits, allowBatteryFallback: false),
             TrayMetric.BatteryPercent => snap.HasBattery && snap.BatteryChargePercent.HasValue
                 ? (hideUnits ? $"{snap.BatteryChargePercent.Value:F0}" : $"{snap.BatteryChargePercent.Value:F0}%", AppleTheme.TextMuted)
                 : ("--", AppleTheme.TextTertiary),
@@ -269,7 +292,7 @@ public sealed class TrayIconRenderer : IDisposable
         bool hideUnits)
     {
         if (string.IsNullOrWhiteSpace(customSensorId))
-            return ("--", Color.FromArgb(148, 163, 184));
+            return ("--", AppleTheme.TextTertiary);
 
         CustomSensorReading? reading = null;
         for (int i = 0; i < snap.CustomSensors.Count; i++)
@@ -282,10 +305,10 @@ public sealed class TrayIconRenderer : IDisposable
         }
 
         if (reading is null || !reading.Value.HasValue)
-            return ("--", Color.FromArgb(148, 163, 184));
+            return ("--", AppleTheme.TextTertiary);
 
         if (reading.SensorType.Equals("Temperature", StringComparison.OrdinalIgnoreCase))
-            return FormatTemp(reading.Value, settings.UseFahrenheit, snap, hideUnits);
+            return FormatTemp(reading.Value, settings.UseFahrenheit, snap, hideUnits, allowBatteryFallback: false);
 
         string text = PowerCalculator.FormatSensorValue(reading.Value, reading.SensorType, settings.UseFahrenheit, compact: true, hideUnits);
         Color color = reading.SensorType switch
@@ -314,11 +337,11 @@ public sealed class TrayIconRenderer : IDisposable
         return ($"0{unit}", AppleTheme.TextSecondary);
     }
 
-    private static (string Text, Color Color) FormatTemp(double? tempC, bool useFahrenheit, TelemetrySnapshot snap, bool hideUnits)
+    private static (string Text, Color Color) FormatTemp(double? tempC, bool useFahrenheit, TelemetrySnapshot snap, bool hideUnits, bool allowBatteryFallback = false)
     {
         if (!tempC.HasValue)
         {
-            if (snap.HasBattery && snap.BatteryChargePercent.HasValue)
+            if (allowBatteryFallback && !snap.IsElevated && snap.HasBattery && snap.BatteryChargePercent.HasValue)
                 return (hideUnits ? $"{snap.BatteryChargePercent.Value:F0}" : $"{snap.BatteryChargePercent.Value:F0}%", AppleTheme.TextMuted);
             return ("--", AppleTheme.TextTertiary);
         }
@@ -362,20 +385,9 @@ public sealed class TrayIconRenderer : IDisposable
         return AppleTheme.BorderStrong;
     }
 
-    private static GraphicsPath CreateRoundedRect(RectangleF rect, float radius)
-    {
-        float d = radius * 2f;
-        var path = new GraphicsPath();
-        path.AddArc(rect.X, rect.Y, d, d, 180, 90);
-        path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
-        path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
-        path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
-        path.CloseFigure();
-        return path;
-    }
-
     public void Dispose()
     {
+        try { SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged; } catch { }
         _currentIcon?.Dispose();
         _currentIcon = null;
     }

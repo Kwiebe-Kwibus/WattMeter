@@ -195,9 +195,9 @@ public sealed class PowerMathTests
     }
 
     [Fact]
-    public void AppVersion_Reflects0114()
+    public void AppVersion_Reflects0120()
     {
-        Assert.Equal("0.11.4", FlyoutForm.AppVersion);
+        Assert.Equal("0.12.0", FlyoutForm.AppVersion);
     }
 
     [Fact]
@@ -228,7 +228,7 @@ public sealed class PowerMathTests
     [Fact]
     public void FlyoutForm_RendersRepeatedlyWithActionButtonsWithoutGdiErrors()
     {
-        using var form = new FlyoutForm(new AppSettings(), () => { }, () => { }, () => false);
+        using var form = new FlyoutForm(new AppSettings(), () => { }, () => false);
         _ = form.Handle;
 
         var histories = new Dictionary<string, MetricHistory>
@@ -388,9 +388,9 @@ public sealed class PowerMathTests
     [Fact]
     public void ComputeSparklineWidth_ExpandsDynamicallyWithoutOverlap()
     {
-        float shortStatW = FlyoutForm.ComputeSparklineWidth(368f, 120f, 1.0f);
-        float longStatW = FlyoutForm.ComputeSparklineWidth(368f, 210f, 1.0f);
-        float hugeStatW = FlyoutForm.ComputeSparklineWidth(368f, 340f, 1.0f);
+        float shortStatW = TelemetryCardRenderer.ComputeSparklineWidth(368f, 120f, 1.0f);
+        float longStatW = TelemetryCardRenderer.ComputeSparklineWidth(368f, 210f, 1.0f);
+        float hugeStatW = TelemetryCardRenderer.ComputeSparklineWidth(368f, 340f, 1.0f);
 
         Assert.True(shortStatW > longStatW);
         Assert.True(shortStatW + 120f + 14f <= 368f);
@@ -398,17 +398,13 @@ public sealed class PowerMathTests
         Assert.Equal(72f, hugeStatW);
 
         // Scales proportionally on 150% DPI
-        float hidpiShortW = FlyoutForm.ComputeSparklineWidth(368f * 1.5f, 120f * 1.5f, 1.5f);
+        float hidpiShortW = TelemetryCardRenderer.ComputeSparklineWidth(368f * 1.5f, 120f * 1.5f, 1.5f);
         Assert.Equal(shortStatW * 1.5f, hidpiShortW, precision: 2);
     }
 
     [Fact]
     public void AppleTheme_EasingCurvesAndTokensMatchSpec()
     {
-        Assert.Equal(0.0, AppleTheme.EaseOutCubic(0.0), precision: 5);
-        Assert.Equal(1.0, AppleTheme.EaseOutCubic(1.0), precision: 5);
-        Assert.True(AppleTheme.EaseOutCubic(0.5) > 0.5);
-
         Assert.Equal(0.0, AppleTheme.EaseOutBack(0.0, 0.55), precision: 5);
         Assert.Equal(1.0, AppleTheme.EaseOutBack(1.0, 0.55), precision: 5);
         Assert.True(AppleTheme.EaseOutBack(0.7, 0.55) > 1.0);
@@ -440,7 +436,7 @@ public sealed class PowerMathTests
     [Fact]
     public void FlyoutForm_RendersAllThreeTabsWithoutGdiErrors()
     {
-        using var form = new FlyoutForm(new AppSettings(), () => { }, () => { }, () => false);
+        using var form = new FlyoutForm(new AppSettings(), () => { }, () => false);
         _ = form.Handle;
         for (int tab = 0; tab <= 2; tab++)
         {
@@ -449,5 +445,154 @@ public sealed class PowerMathTests
             form.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, form.Width, form.Height));
             Assert.Equal(form.Width, bmp.Width);
         }
+    }
+
+    [Fact]
+    public void IntelIgcl_DecodeTelemetryValue_HandlesDoubleFloatAndIntegers()
+    {
+        Assert.Equal(64.5, IntelIgclReader.DecodeTelemetryValue(9, 0, 0, 0, 0f, 64.5));
+        Assert.Equal(52.25, IntelIgclReader.DecodeTelemetryValue(8, 0, 0, 0, 52.25f, 0.0)!.Value, precision: 4);
+        Assert.Equal(42u, IntelIgclReader.DecodeTelemetryValue(5, 42u, 0, 0, 0f, 0.0));
+        Assert.Equal(-15.0, IntelIgclReader.DecodeTelemetryValue(4, unchecked((uint)-15), 0, 0, 0f, 0.0));
+        Assert.Null(IntelIgclReader.DecodeTelemetryValue(99, 0, 0, 0, 0f, 0.0));
+        Assert.Null(IntelIgclReader.DecodeTelemetryValue(9, 0, 0, 0, 0f, double.NaN));
+    }
+
+    [Fact]
+    public void IntelMsr_ComputeSafeEnergyWatts_RejectsSleepGapAndUnrealisticSpike()
+    {
+        double unit = 1.0 / 16384.0;
+        double? normal = IntelMsrReader.ComputeSafeEnergyWatts(1000, 1000 + 16384 * 20, unit, 2.0, 1000.0);
+        Assert.NotNull(normal);
+        Assert.Equal(10.0, normal!.Value, precision: 4);
+
+        Assert.Null(IntelMsrReader.ComputeSafeEnergyWatts(1000, 2000, unit, 45.0, 1000.0));
+        // Simulates MSR counter reset after sleep causing unsigned wrap into thousands of watts.
+        Assert.Null(IntelMsrReader.ComputeSafeEnergyWatts(500_000_000, 100, unit, 2.0, 1000.0));
+    }
+
+    [Fact]
+    public void PickSensor_PrefersHigherPriorityPartialMatchOverLaterLowerPriorityMatch()
+    {
+        var hw = new FakeHardware("Test CPU", LibreHardwareMonitor.Hardware.HardwareType.Cpu);
+        hw.Sensors =
+        [
+            new FakeSensor(hw, "Package Power", LibreHardwareMonitor.Hardware.SensorType.Power, 18.0f, 0),
+            new FakeSensor(hw, "CPU Cores Power", LibreHardwareMonitor.Hardware.SensorType.Power, 12.0f, 1)
+        ];
+
+        double? picked = SensorMonitor.PickSensor(hw, LibreHardwareMonitor.Hardware.SensorType.Power, "CPU Package", "Package", "PPT", "CPU Cores");
+        Assert.Equal(18.0, picked);
+
+        hw.Sensors =
+        [
+            new FakeSensor(hw, "Package Power", LibreHardwareMonitor.Hardware.SensorType.Power, 18.0f, 0),
+            new FakeSensor(hw, "PPT", LibreHardwareMonitor.Hardware.SensorType.Power, 22.0f, 1)
+        ];
+        Assert.Equal(22.0, SensorMonitor.PickSensor(hw, LibreHardwareMonitor.Hardware.SensorType.Power, "CPU Package", "Package", "PPT", "CPU Cores"));
+    }
+
+    [Fact]
+    public void TrayIconRenderer_MissingGpuOrCustomTemp_DoesNotFallbackToBatteryPercent()
+    {
+        var snap = new TelemetrySnapshot
+        {
+            IsElevated = false,
+            HasBattery = true,
+            BatteryChargePercent = 85,
+            CpuTempC = null,
+            IgpuTempC = null,
+            DgpuTempC = null,
+            CustomSensors = [new CustomSensorReading("/nvme/0/temperature/0", "SSD Temp", "NVMe", "Temperature", null)]
+        };
+        var settings = new AppSettings();
+
+        var (gpuText, _) = TrayIconRenderer.FormatMetric(snap, settings, TrayMetric.GpuTemp);
+        var (customText, _) = TrayIconRenderer.FormatMetric(snap, settings, TrayMetric.Custom, customSensorId: "/nvme/0/temperature/0");
+        var (cpuText, _) = TrayIconRenderer.FormatMetric(snap, settings, TrayMetric.CpuTemp);
+
+        Assert.Equal("--", gpuText);
+        Assert.Equal("--", customText);
+        Assert.Equal("85%", cpuText);
+    }
+
+    [Fact]
+    public void Settings_JsonRoundTrip_PreservesCaseInsensitiveMachineMapAndHandlesNull()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"WattMeter-SettingsTest-{Guid.NewGuid():N}");
+        string path = Path.Combine(tempDir, "settings.json");
+        try
+        {
+            var s = new AppSettings();
+            s.SetPinnedSensors([new CustomSensorConfig { Id = "/ram/0/load/0", Label = "Memory Load", HardwareType = "Memory" }]);
+            s.SaveTo(path);
+
+            Assert.Empty(Directory.GetFiles(tempDir, "*.tmp.*"));
+            var loaded = AppSettings.LoadFrom(path);
+            Assert.True(loaded.PinnedSensorsByMachine.ContainsKey(Environment.MachineName.ToLowerInvariant()));
+            Assert.Single(loaded.GetPinnedSensors());
+
+            File.WriteAllText(path, """{ "PinnedSensorsByMachine": null }""");
+            var nullMap = AppSettings.LoadFrom(path);
+            Assert.NotNull(nullMap.PinnedSensorsByMachine);
+            Assert.Empty(nullMap.GetPinnedSensors());
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Theory]
+    [InlineData("Intel(R) Arc(TM) A770M Graphics", true)]
+    [InlineData("Intel(R) Arc(TM) A370M Graphics", true)]
+    [InlineData("Intel(R) Arc(TM) B390 GPU", false)]
+    public void GpuClassifier_RecognizesMobileDiscreteIntelArcGpus(string gpuName, bool expectedDiscrete)
+    {
+        Assert.Equal(expectedDiscrete, SensorMonitor.IsLikelyDiscreteGpu(gpuName));
+    }
+
+    private sealed class FakeHardware(string name, LibreHardwareMonitor.Hardware.HardwareType hardwareType) : LibreHardwareMonitor.Hardware.IHardware
+    {
+        public LibreHardwareMonitor.Hardware.HardwareType HardwareType { get; } = hardwareType;
+        public LibreHardwareMonitor.Hardware.Identifier Identifier { get; } = new("fake", "0");
+        public string Name { get; set; } = name;
+        public LibreHardwareMonitor.Hardware.IHardware? Parent => null;
+        public IDictionary<string, string> Properties { get; } = new Dictionary<string, string>();
+        public LibreHardwareMonitor.Hardware.ISensor[] Sensors { get; set; } = [];
+        public LibreHardwareMonitor.Hardware.IHardware[] SubHardware { get; set; } = [];
+        public event LibreHardwareMonitor.Hardware.SensorEventHandler? SensorAdded { add { } remove { } }
+        public event LibreHardwareMonitor.Hardware.SensorEventHandler? SensorRemoved { add { } remove { } }
+        public string GetReport() => "";
+        public void Update() { }
+        public void Accept(LibreHardwareMonitor.Hardware.IVisitor visitor) { }
+        public void Traverse(LibreHardwareMonitor.Hardware.IVisitor visitor) { }
+    }
+
+    private sealed class FakeSensor(
+        LibreHardwareMonitor.Hardware.IHardware hardware,
+        string name,
+        LibreHardwareMonitor.Hardware.SensorType sensorType,
+        float? value,
+        int index) : LibreHardwareMonitor.Hardware.ISensor
+    {
+        public LibreHardwareMonitor.Hardware.IControl? Control => null;
+        public LibreHardwareMonitor.Hardware.IHardware Hardware { get; } = hardware;
+        public LibreHardwareMonitor.Hardware.Identifier Identifier { get; } = new("fake", "0", sensorType.ToString().ToLowerInvariant(), index.ToString());
+        public int Index { get; } = index;
+        public bool IsDefaultHidden => false;
+        public float? Max => value;
+        public float? Min => value;
+        public string Name { get; set; } = name;
+        public IReadOnlyList<LibreHardwareMonitor.Hardware.IParameter> Parameters => [];
+        public LibreHardwareMonitor.Hardware.SensorType SensorType { get; } = sensorType;
+        public float? Value => value;
+        public IEnumerable<LibreHardwareMonitor.Hardware.SensorValue> Values => [];
+        public TimeSpan ValuesTimeWindow { get; set; } = TimeSpan.Zero;
+        public void ClearValues() { }
+        public void ResetMax() { }
+        public void ResetMin() { }
+        public void Accept(LibreHardwareMonitor.Hardware.IVisitor visitor) { }
+        public void Traverse(LibreHardwareMonitor.Hardware.IVisitor visitor) { }
     }
 }

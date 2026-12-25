@@ -1,215 +1,100 @@
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
-using System.Runtime.InteropServices;
 
 namespace WattMeter;
 
-public enum AppleButtonVariant
+internal sealed class OverlayScrollbar
 {
-    Default,
-    Primary,
-    Ghost
-}
+    public int ScrollY { get; set; }
+    public int TotalHeight { get; set; }
+    public bool IsDragging { get; private set; }
 
-public static class AppleTheme
-{
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SystemParametersInfo(uint uiAction, uint uiParam, out bool pvParam, uint fWinIni);
+    private int _dragStartMouseY;
+    private int _dragStartScrollY;
 
-    [DllImport("winmm.dll")]
-    private static extern uint timeBeginPeriod(uint uPeriod);
+    public int MaxScrollY(int viewportHeight) => Math.Max(0, TotalHeight - viewportHeight);
+    public int TrackReserve(float scale) => (int)Math.Round(10 * scale);
 
-    [DllImport("winmm.dll")]
-    private static extern uint timeEndPeriod(uint uPeriod);
+    public void Clamp(int viewportHeight) =>
+        ScrollY = Math.Clamp(ScrollY, 0, MaxScrollY(viewportHeight));
 
-    private static int _activeAnimations;
-
-    internal static void BeginHighResAnimation()
+    public bool HandleWheel(int delta, int stepBasePx, int viewportHeight, float scale)
     {
-        if (Interlocked.Increment(ref _activeAnimations) == 1)
-        {
-            try { timeBeginPeriod(1); } catch { }
-        }
+        int max = MaxScrollY(viewportHeight);
+        if (max <= 0) return false;
+        int deltaPx = (int)Math.Round(-delta / 120.0 * stepBasePx * scale);
+        int next = Math.Clamp(ScrollY + deltaPx, 0, max);
+        if (next == ScrollY) return false;
+        ScrollY = next;
+        return true;
     }
 
-    internal static void EndHighResAnimation()
+    public bool IsInTrack(int x, int width, int viewportHeight, float scale) =>
+        MaxScrollY(viewportHeight) > 0 && x >= width - TrackReserve(scale) - 4;
+
+    public bool HandleMouseDown(Point pt, int width, int viewportHeight, float scale, Control owner)
     {
-        if (Interlocked.Decrement(ref _activeAnimations) == 0)
+        if (!IsInTrack(pt.X, width, viewportHeight, scale))
+            return false;
+
+        int max = MaxScrollY(viewportHeight);
+        (int thumbY, int thumbH) = GetThumbMetrics(viewportHeight, scale);
+        if (pt.Y >= thumbY && pt.Y <= thumbY + thumbH)
         {
-            try { timeEndPeriod(1); } catch { }
-        }
-    }
-
-    private const uint SPI_GETCLIENTAREAANIMATION = 0x1042;
-
-    // Surfaces & Elevation
-    public static readonly Color BgWindow = Color.FromArgb(0x14, 0x14, 0x16);
-    public static readonly Color BgInput = Color.FromArgb(0x16, 0x16, 0x19);
-    public static readonly Color BgSurface = Color.FromArgb(0x1C, 0x1C, 0x1E);
-    public static readonly Color BgCard = Color.FromArgb(0x22, 0x22, 0x26);
-    public static readonly Color BgCardHover = Color.FromArgb(0x27, 0x27, 0x2C);
-    public static readonly Color BgOverlay = Color.FromArgb(0x26, 0x26, 0x2B);
-    public static readonly Color BgElevated = Color.FromArgb(0x2C, 0x2C, 0x30);
-    public static readonly Color BgBtnHover = Color.FromArgb(0x36, 0x36, 0x3B);
-    public static readonly Color BgBtnPressed = Color.FromArgb(0x24, 0x24, 0x28);
-    public static readonly Color BgBtnDisabled = Color.FromArgb(0x1D, 0x1D, 0x20);
-    public static readonly Color BgToggleOff = Color.FromArgb(0x38, 0x38, 0x3C);
-
-    // Borders & Dividers
-    public static readonly Color BorderSubtle = Color.FromArgb(20, 255, 255, 255);
-    public static readonly Color BorderInput = Color.FromArgb(26, 255, 255, 255);
-    public static readonly Color BorderStrong = Color.FromArgb(31, 255, 255, 255);
-    public static readonly Color BorderCardHover = Color.FromArgb(48, 255, 255, 255);
-    public static readonly Color BorderSpecular = Color.FromArgb(31, 255, 255, 255);
-    public static readonly Color DividerRow = Color.FromArgb(13, 255, 255, 255);
-    public static readonly Color HoverRow = Color.FromArgb(12, 255, 255, 255);
-    public static readonly Color BgGhost = Color.FromArgb(15, 255, 255, 255);
-
-    // Text Hierarchy
-    public static readonly Color TextPrimary = Color.FromArgb(0xF5, 0xF5, 0xF7);
-    public static readonly Color TextSecondary = Color.FromArgb(0xD1, 0xD1, 0xD6);
-    public static readonly Color TextMuted = Color.FromArgb(0xA1, 0xA1, 0xA6);
-    public static readonly Color TextTertiary = Color.FromArgb(0x8E, 0x8E, 0x93);
-    public static readonly Color TextPlaceholder = Color.FromArgb(0x6E, 0x6E, 0x73);
-    public static readonly Color TextDisabled = Color.FromArgb(0x7A, 0x7A, 0x82);
-
-    // Semantic Accents
-    public static readonly Color AccentBlue = Color.FromArgb(0x0A, 0x84, 0xFF);
-    public static readonly Color AccentBlueHover = Color.FromArgb(0x33, 0x99, 0xFF);
-    public static readonly Color AccentBluePressed = Color.FromArgb(0x00, 0x6C, 0xE6);
-    public static readonly Color AccentBlueTint = Color.FromArgb(46, 0x0A, 0x84, 0xFF);
-    public static readonly Color AccentBlueBorder = Color.FromArgb(97, 0x0A, 0x84, 0xFF);
-    public static readonly Color AccentBlueText = Color.FromArgb(0x66, 0xB2, 0xFF);
-
-    public static readonly Color AccentGreen = Color.FromArgb(0x30, 0xD1, 0x58);
-    public static readonly Color AccentGreenTint = Color.FromArgb(38, 0x30, 0xD1, 0x58);
-    public static readonly Color AccentGreenBorder = Color.FromArgb(87, 0x30, 0xD1, 0x58);
-    public static readonly Color AccentGreenText = Color.FromArgb(0x5C, 0xE0, 0x7F);
-
-    public static readonly Color AccentAmber = Color.FromArgb(0xFF, 0x9F, 0x0A);
-    public static readonly Color AccentAmberTint = Color.FromArgb(38, 0xFF, 0x9F, 0x0A);
-    public static readonly Color AccentAmberBorder = Color.FromArgb(87, 0xFF, 0x9F, 0x0A);
-    public static readonly Color AccentAmberText = Color.FromArgb(0xFF, 0xB3, 0x40);
-
-    public static readonly Color AccentRed = Color.FromArgb(0xFF, 0x45, 0x3A);
-    public static readonly Color AccentRedTint = Color.FromArgb(36, 0xFF, 0x45, 0x3A);
-    public static readonly Color AccentRedBorder = Color.FromArgb(82, 0xFF, 0x45, 0x3A);
-    public static readonly Color AccentRedText = Color.FromArgb(0xFF, 0x7B, 0x73);
-
-    public static readonly Color AccentPurple = Color.FromArgb(0xBF, 0x5A, 0xF2);
-
-    private static readonly Lazy<string> ResolvedFontFamily = new(() =>
-    {
-        try
-        {
-            using var fonts = new InstalledFontCollection();
-            foreach (var f in fonts.Families)
-            {
-                if (f.Name.Equals("Segoe UI Variable Text", StringComparison.OrdinalIgnoreCase))
-                    return "Segoe UI Variable Text";
-            }
-        }
-        catch { }
-        return "Segoe UI";
-    });
-
-    public static string FontFamilyName => ResolvedFontFamily.Value;
-
-    public static Font CreateFont(float basePx, FontStyle style, float scale) =>
-        new(FontFamilyName, basePx * scale, style, GraphicsUnit.Pixel);
-
-    public static Font CreateUiFont(float pt, FontStyle style = FontStyle.Regular) =>
-        new(FontFamilyName, pt, style, GraphicsUnit.Point);
-
-    public static GraphicsPath RoundedRect(RectangleF rect, float radius)
-    {
-        var path = new GraphicsPath();
-        if (rect.Width <= 0.5f || rect.Height <= 0.5f)
-            return path;
-
-        float r = Math.Clamp(radius, 0f, Math.Min(rect.Width, rect.Height) / 2f);
-        if (r <= 0.25f)
-        {
-            path.AddRectangle(rect);
-            return path;
-        }
-
-        float d = r * 2f;
-        path.AddArc(rect.X, rect.Y, d, d, 180, 90);
-        path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
-        path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
-        path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
-        path.CloseFigure();
-        return path;
-    }
-
-    public static bool ShouldAnimate()
-    {
-        try
-        {
-            return !SystemParametersInfo(SPI_GETCLIENTAREAANIMATION, 0, out bool enabled, 0) || enabled;
-        }
-        catch
-        {
+            IsDragging = true;
+            _dragStartMouseY = pt.Y;
+            _dragStartScrollY = ScrollY;
+            owner.Capture = true;
             return true;
         }
+
+        double ratio = Math.Clamp((double)(pt.Y - thumbH / 2) / Math.Max(1, viewportHeight - thumbH), 0.0, 1.0);
+        ScrollY = (int)Math.Round(ratio * max);
+        return true;
     }
 
-    public static double EaseOutCubic(double t)
+    public bool HandleMouseMove(Point pt, int viewportHeight, float scale)
     {
-        double clamped = Math.Clamp(t, 0.0, 1.0);
-        double inv = 1.0 - clamped;
-        return 1.0 - inv * inv * inv;
+        int max = MaxScrollY(viewportHeight);
+        if (!IsDragging || max <= 0) return false;
+
+        (_, int thumbH) = GetThumbMetrics(viewportHeight, scale);
+        int trackRange = Math.Max(1, viewportHeight - thumbH);
+        int dy = pt.Y - _dragStartMouseY;
+        ScrollY = Math.Clamp(_dragStartScrollY + (int)Math.Round((double)dy / trackRange * max), 0, max);
+        return true;
     }
 
-    public static double EaseOutBack(double t, double overshoot = 0.55)
+    public bool HandleMouseUp(Control owner)
     {
-        double clamped = Math.Clamp(t, 0.0, 1.0);
-        double c1 = Math.Max(0.0, overshoot);
-        double c3 = c1 + 1.0;
-        double x = clamped - 1.0;
-        return 1.0 + c3 * x * x * x + c1 * x * x;
+        if (!IsDragging) return false;
+        IsDragging = false;
+        owner.Capture = false;
+        return true;
     }
 
-    public static Color LerpColor(Color a, Color b, double t)
+    public void Paint(Graphics g, int width, int viewportHeight, float scale, float rightInsetPx = 4f)
     {
-        double c = Math.Clamp(t, 0.0, 1.0);
-        return Color.FromArgb(
-            (int)Math.Round(a.A + (b.A - a.A) * c),
-            (int)Math.Round(a.R + (b.R - a.R) * c),
-            (int)Math.Round(a.G + (b.G - a.G) * c),
-            (int)Math.Round(a.B + (b.B - a.B) * c));
+        if (MaxScrollY(viewportHeight) <= 0) return;
+
+        (int thumbY, int thumbH) = GetThumbMetrics(viewportHeight, scale);
+        float thumbW = Math.Max(4f, 6f * scale);
+        float thumbX = width - thumbW - rightInsetPx * scale;
+        var thumbRect = new RectangleF(thumbX, thumbY + 2f, thumbW, Math.Max(12f, thumbH - 4f));
+        using var thumbPath = AppleTheme.RoundedRect(thumbRect, 3f * scale);
+        using var thumbBrush = new SolidBrush(IsDragging ? AppleTheme.TextTertiary : Color.FromArgb(90, 255, 255, 255));
+        g.FillPath(thumbBrush, thumbPath);
     }
 
-    public static ContextMenuStrip CreateDarkMenu() => new()
+    private (int Y, int Height) GetThumbMetrics(int viewportHeight, float scale)
     {
-        Renderer = new ToolStripProfessionalRenderer(new AppleMenuColorTable()),
-        ForeColor = TextPrimary,
-        BackColor = BgOverlay,
-        ShowImageMargin = true
-    };
-
-    private sealed class AppleMenuColorTable : ProfessionalColorTable
-    {
-        private static readonly Color MenuBorderCol = Color.FromArgb(60, 60, 66);
-
-        public override Color MenuBorder => MenuBorderCol;
-        public override Color MenuItemBorder => BgBtnHover;
-        public override Color MenuItemSelected => BgBtnHover;
-        public override Color MenuItemSelectedGradientBegin => BgBtnHover;
-        public override Color MenuItemSelectedGradientEnd => BgBtnHover;
-        public override Color MenuStripGradientBegin => BgOverlay;
-        public override Color MenuStripGradientEnd => BgOverlay;
-        public override Color ToolStripDropDownBackground => BgOverlay;
-        public override Color ImageMarginGradientBegin => BgOverlay;
-        public override Color ImageMarginGradientMiddle => BgOverlay;
-        public override Color ImageMarginGradientEnd => BgOverlay;
-        public override Color SeparatorDark => MenuBorderCol;
-        public override Color SeparatorLight => BgOverlay;
-        public override Color CheckBackground => AccentBlue;
-        public override Color CheckSelectedBackground => AccentBlueHover;
+        int total = Math.Max(1, TotalHeight);
+        int max = MaxScrollY(viewportHeight);
+        int thumbH = Math.Max((int)Math.Round(24 * scale), (int)Math.Round((double)viewportHeight / total * viewportHeight));
+        int maxThumbY = Math.Max(1, viewportHeight - thumbH);
+        int thumbY = max > 0 ? (int)Math.Round((double)ScrollY / max * maxThumbY) : 0;
+        return (thumbY, thumbH);
     }
 }
 
@@ -325,13 +210,12 @@ public sealed class AppleButton : Control, IButtonControl
             g.DrawPath(focusPen, focusPath);
         }
 
-        using var font = AppleTheme.CreateFont(11.5f, _variant == AppleButtonVariant.Primary ? FontStyle.Bold : FontStyle.Regular, s);
-        var textBounds = new Rectangle(0, 0, Width, Height);
+        Font font = AppleTheme.GetFont(11.5f, _variant == AppleButtonVariant.Primary ? FontStyle.Bold : FontStyle.Regular, s);
         TextRenderer.DrawText(
             g,
             Text,
             font,
-            textBounds,
+            new Rectangle(0, 0, Width, Height),
             fg,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
     }
@@ -346,6 +230,7 @@ public sealed class AppleSegmentedControl : Control
     private float _fromPillX;
     private float _toPillX;
     private long _animStartMs;
+    private bool _animActive;
     private readonly System.Windows.Forms.Timer _animTimer;
     private bool _focusFromKeyboard;
 
@@ -372,8 +257,6 @@ public sealed class AppleSegmentedControl : Control
         _animTimer = new System.Windows.Forms.Timer { Interval = 8 };
         _animTimer.Tick += OnAnimTick;
     }
-
-    private bool _animActive;
 
     private void StopPillAnimation()
     {
@@ -556,8 +439,8 @@ public sealed class AppleSegmentedControl : Control
             g.DrawPath(focusPen, focusPath);
         }
 
-        using var activeFont = AppleTheme.CreateFont(11.5f, FontStyle.Bold, s);
-        using var inactiveFont = AppleTheme.CreateFont(11.5f, FontStyle.Regular, s);
+        Font activeFont = AppleTheme.GetFont(11.5f, FontStyle.Bold, s);
+        Font inactiveFont = AppleTheme.GetFont(11.5f, FontStyle.Regular, s);
 
         for (int i = 0; i < _labels.Count; i++)
         {
@@ -601,6 +484,7 @@ public sealed class AppleToggleSwitch : Control
     private double _fromProgress;
     private double _toProgress;
     private long _animStartMs;
+    private bool _animActive;
     private readonly System.Windows.Forms.Timer _animTimer;
 
     public event EventHandler? CheckedChanged;
@@ -627,8 +511,6 @@ public sealed class AppleToggleSwitch : Control
         _animTimer = new System.Windows.Forms.Timer { Interval = 8 };
         _animTimer.Tick += OnAnimTick;
     }
-
-    private bool _animActive;
 
     private void StopSlideAnimation()
     {
@@ -788,7 +670,6 @@ public sealed class AppleToggleSwitch : Control
         float squash = _pressed ? 5f * s : (_animActive ? (float)(2.5 * s * Math.Sin(Math.PI * midT)) : 0f);
         float thumbW = thumbDia + squash;
         float travel = trackW - pad * 2f - thumbDia;
-        // Preserve subtle OutBack overshoot (~1px) instead of clamping to a hard wall.
         float rawX = trackRect.X + pad + (float)(travel * _slideProgress);
         float thumbX = _slideProgress > 0.5
             ? Math.Max(trackRect.X + pad - 1.5f * s, rawX - squash)
@@ -837,6 +718,7 @@ public sealed class AppleDropdown : Control
     private bool _menuOpen;
     private bool _focusFromKeyboard;
     private ContextMenuStrip? _menu;
+    private Font? _menuFont;
 
     public event EventHandler? SelectedIndexChanged;
     public event EventHandler? MenuOpened;
@@ -910,9 +792,16 @@ public sealed class AppleDropdown : Control
     private void ShowMenu()
     {
         if (_items.Count == 0) return;
+        if (_menuOpen)
+        {
+            _menu?.Close();
+            return;
+        }
+
         _menu?.Dispose();
+        _menuFont ??= AppleTheme.CreateUiFont(9f);
         _menu = AppleTheme.CreateDarkMenu();
-        _menu.Font = AppleTheme.CreateUiFont(9f);
+        _menu.Font = _menuFont;
 
         for (int i = 0; i < _items.Count; i++)
         {
@@ -927,6 +816,7 @@ public sealed class AppleDropdown : Control
 
         _menu.Closed += (_, _) =>
         {
+            if (!_menuOpen) return;
             _menuOpen = false;
             Invalidate();
             MenuClosed?.Invoke(this, EventArgs.Empty);
@@ -968,7 +858,7 @@ public sealed class AppleDropdown : Control
         int chevronArea = (int)Math.Round(22 * s);
         int padL = (int)Math.Round(10 * s);
         string text = SelectedItem?.ToString() ?? "";
-        using var font = AppleTheme.CreateFont(11f, FontStyle.Regular, s);
+        Font font = AppleTheme.GetFont(11f, FontStyle.Regular, s);
         var textBounds = new Rectangle(padL, 0, Math.Max(10, Width - padL - chevronArea), Height);
         TextRenderer.DrawText(
             g,
@@ -978,7 +868,6 @@ public sealed class AppleDropdown : Control
             AppleTheme.TextPrimary,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
 
-        // Vector downward chevron on right
         float cx = Width - chevronArea * 0.55f;
         float cy = Height * 0.5f;
         float arm = 3.5f * s;
@@ -998,7 +887,18 @@ public sealed class AppleDropdown : Control
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) _menu?.Dispose();
+        if (disposing)
+        {
+            if (_menuOpen)
+            {
+                _menuOpen = false;
+                MenuClosed?.Invoke(this, EventArgs.Empty);
+            }
+            _menu?.Dispose();
+            _menu = null;
+            _menuFont?.Dispose();
+            _menuFont = null;
+        }
         base.Dispose(disposing);
     }
 }
@@ -1010,7 +910,7 @@ public sealed class AppleStepper : Control
     private double _maximum = 100;
     private double _step = 1;
     private string _suffix = "";
-    private int _hoverZone; // 0 = none, -1 = minus, 1 = plus
+    private int _hoverZone;
     private int _pressZone;
     private bool _focusFromKeyboard;
 
@@ -1169,8 +1069,8 @@ public sealed class AppleStepper : Control
         }
 
         float bz = ButtonZoneWidth;
-        using var signFont = AppleTheme.CreateFont(13f, FontStyle.Bold, s);
-        using var valFont = AppleTheme.CreateFont(11.5f, FontStyle.Bold, s);
+        Font signFont = AppleTheme.GetFont(13f, FontStyle.Bold, s);
+        Font valFont = AppleTheme.GetFont(11.5f, FontStyle.Bold, s);
 
         bool canDec = _value > _minimum + 0.001;
         bool canInc = _value < _maximum - 0.001;

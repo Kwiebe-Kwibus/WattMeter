@@ -129,13 +129,16 @@ public sealed class AppSettings
         WriteIndented = true
     };
 
-    public static AppSettings Load()
+    public static AppSettings Load() => LoadFrom(SettingsPath);
+
+    internal static AppSettings LoadFrom(string path)
     {
-        try
+        bool fileExists = File.Exists(path);
+        if (fileExists)
         {
-            if (File.Exists(SettingsPath))
+            try
             {
-                var json = File.ReadAllText(SettingsPath);
+                var json = File.ReadAllText(path);
                 var loaded = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
                 if (loaded is not null)
                 {
@@ -143,15 +146,34 @@ public sealed class AppSettings
                     return loaded;
                 }
             }
-        }
-        catch
-        {
-            // Fall back to defaults if settings file is unreadable or corrupt.
+            catch
+            {
+                // Preserve unreadable file for inspection instead of overwriting it with defaults.
+                TryBackupCorruptFile(path);
+                return new AppSettings();
+            }
+
+            TryBackupCorruptFile(path);
+            return new AppSettings();
         }
 
         var defaults = new AppSettings();
-        defaults.Save();
+        defaults.SaveTo(path);
         return defaults;
+    }
+
+    private static void TryBackupCorruptFile(string path)
+    {
+        try
+        {
+            string backupPath = path + ".corrupt";
+            if (!File.Exists(backupPath))
+                File.Copy(path, backupPath, overwrite: false);
+        }
+        catch
+        {
+            // Non-fatal if backup cannot be created.
+        }
     }
 
     public void Normalize()
@@ -161,19 +183,41 @@ public sealed class AppSettings
         if (RestOfSystemWatts.HasValue)
             RestOfSystemWatts = Math.Clamp(RestOfSystemWatts.Value, 0.0, 150.0);
         ActiveFlyoutTab = ActiveFlyoutTab is 0 or 1 ? ActiveFlyoutTab : 0;
+
+        if (PinnedSensorsByMachine is null)
+        {
+            PinnedSensorsByMachine = new Dictionary<string, List<CustomSensorConfig>>(StringComparer.OrdinalIgnoreCase);
+        }
+        else if (PinnedSensorsByMachine.Comparer != StringComparer.OrdinalIgnoreCase)
+        {
+            var normalized = new Dictionary<string, List<CustomSensorConfig>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in PinnedSensorsByMachine)
+                normalized[kv.Key] = kv.Value ?? [];
+            PinnedSensorsByMachine = normalized;
+        }
     }
 
-    public void Save()
+    public void Save() => SaveTo(SettingsPath);
+
+    internal void SaveTo(string path)
     {
+        string tmp = $"{path}.tmp.{Environment.ProcessId}";
         try
         {
             Normalize();
-            Directory.CreateDirectory(SettingsDirectory);
-            File.WriteAllText(SettingsPath, JsonSerializer.Serialize(this, JsonOptions));
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+            File.WriteAllText(tmp, JsonSerializer.Serialize(this, JsonOptions));
+            File.Move(tmp, path, overwrite: true);
         }
         catch
         {
             // Non-fatal if %AppData% is temporarily read-only.
+        }
+        finally
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
         }
     }
 }

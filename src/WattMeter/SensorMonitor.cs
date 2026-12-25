@@ -70,17 +70,28 @@ public sealed class SensorMonitor : IDisposable
     private bool _lhmProbed;
     private bool _lhmCpuProvidesTelemetry;
     private bool _lhmIgpuProvidesTelemetry;
+    private bool _disposed;
 
     private string? _cachedCpuName;
     private string? _cachedIgpuName;
     private string? _cachedDgpuName;
     private bool _hasBattery;
-    private bool _hasHardwarePowerMeter;
+    private bool? _hardwarePowerMeterAvailable;
     private double? _cachedFullCapacityWh;
     private double? _cachedBatteryVoltageV;
     private int _voltageSampleCounter;
+    private bool _moboEnabled, _memEnabled, _storageEnabled, _netEnabled, _ctrlEnabled, _psuEnabled, _battEnabled;
+    private bool _bindingsDirty;
     private List<CustomSensorConfig> _activeCustomList = [];
     private Dictionary<string, CustomSensorConfig> _activeCustomById = new(StringComparer.Ordinal);
+    private List<BoundCustomSensor> _boundCustomSensors = [];
+    private HashSet<IHardware> _customHardwareRoots = [];
+
+    private readonly record struct BoundCustomSensor(
+        IHardware RootHardware,
+        ISensor Sensor,
+        CustomSensorConfig Config,
+        string DisplayHardwareName);
 
     public SensorMonitor(bool isElevated, AppSettings? initialSettings = null)
     {
@@ -117,26 +128,27 @@ public sealed class SensorMonitor : IDisposable
     {
         lock (_readLock)
         {
+            if (_disposed) return;
             _activeCustomList = [.. settings.GetAllActiveCustomSensors()];
             _activeCustomById = _activeCustomList.ToDictionary(s => s.Id, StringComparer.Ordinal);
             ApplyLhmModuleFlagsLocked();
+            _bindingsDirty = true;
         }
     }
 
     public IReadOnlyList<DiscoveredSensorInfo> DiscoverAllSensors(AppSettings settings)
     {
+        var result = new List<DiscoveredSensorInfo>();
         TelemetrySnapshot snap;
+
         lock (_readLock)
         {
+            if (_disposed) return [];
             _activeCustomList = [.. settings.GetAllActiveCustomSensors()];
             _activeCustomById = _activeCustomList.ToDictionary(s => s.Id, StringComparer.Ordinal);
+            _bindingsDirty = true;
             snap = ReadCore(settings);
-        }
 
-        var result = new List<DiscoveredSensorInfo>();
-
-        lock (_readLock)
-        {
             if (_lhmOpened)
             {
                 try
@@ -155,20 +167,22 @@ public sealed class SensorMonitor : IDisposable
                     // populate live readings on first scan.
                     UpdateHardwareTree(_computer.Hardware);
                     Thread.Sleep(50);
+                    UpdateHardwareTree(_computer.Hardware);
 
                     foreach (IHardware hw in _computer.Hardware)
                     {
                         try
                         {
-                            hw.Update();
-                            CollectSensorsRecursive(hw, hw.Name, hw.HardwareType.ToString(), result);
+                            string hwType = hw.HardwareType.ToString();
+                            ForEachHardwareRecursive(hw, hw.Name, (node, displayName) => CollectSensors(node, displayName, hwType, result));
                         }
                         catch { }
                     }
                 }
                 finally
                 {
-                    ApplyLhmModuleFlagsLocked();
+                    ApplyLhmModuleFlagsLocked(force: true);
+                    _bindingsDirty = true;
                 }
             }
         }
@@ -191,14 +205,11 @@ public sealed class SensorMonitor : IDisposable
         }
     }
 
-    private static void CollectSensorsRecursive(IHardware hw, string hwName, string hwType, List<DiscoveredSensorInfo> dest)
+    private static void ForEachHardwareRecursive(IHardware hw, string displayName, Action<IHardware, string> visitor)
     {
-        CollectSensors(hw, hwName, hwType, dest);
+        visitor(hw, displayName);
         foreach (IHardware sub in hw.SubHardware)
-        {
-            sub.Update();
-            CollectSensorsRecursive(sub, $"{hwName} · {sub.Name}", hwType, dest);
-        }
+            ForEachHardwareRecursive(sub, $"{displayName} · {sub.Name}", visitor);
     }
 
     private static void AddBuiltInDiscoveredSensors(TelemetrySnapshot s, List<DiscoveredSensorInfo> dest)
@@ -264,7 +275,7 @@ public sealed class SensorMonitor : IDisposable
         }
     }
 
-    private void ApplyLhmModuleFlagsLocked()
+    private void ApplyLhmModuleFlagsLocked(bool force = false)
     {
         if (!_lhmOpened) return;
 
@@ -290,13 +301,42 @@ public sealed class SensorMonitor : IDisposable
                 batt = true;
         }
 
-        _computer.IsMotherboardEnabled = mobo;
-        _computer.IsMemoryEnabled = mem;
-        _computer.IsStorageEnabled = storage;
-        _computer.IsNetworkEnabled = net;
-        _computer.IsControllerEnabled = ctrl;
-        _computer.IsPsuEnabled = psu;
-        _computer.IsBatteryEnabled = batt;
+        if (force || mobo != _moboEnabled) { _computer.IsMotherboardEnabled = mobo; _moboEnabled = mobo; }
+        if (force || mem != _memEnabled) { _computer.IsMemoryEnabled = mem; _memEnabled = mem; }
+        if (force || storage != _storageEnabled) { _computer.IsStorageEnabled = storage; _storageEnabled = storage; }
+        if (force || net != _netEnabled) { _computer.IsNetworkEnabled = net; _netEnabled = net; }
+        if (force || ctrl != _ctrlEnabled) { _computer.IsControllerEnabled = ctrl; _ctrlEnabled = ctrl; }
+        if (force || psu != _psuEnabled) { _computer.IsPsuEnabled = psu; _psuEnabled = psu; }
+        if (force || batt != _battEnabled) { _computer.IsBatteryEnabled = batt; _battEnabled = batt; }
+    }
+
+    private void RebuildCustomBindingsLocked()
+    {
+        _bindingsDirty = false;
+        _boundCustomSensors.Clear();
+        _customHardwareRoots.Clear();
+        if (!_lhmOpened || _activeCustomList.Count == 0)
+            return;
+
+        foreach (IHardware root in _computer.Hardware)
+        {
+            try
+            {
+                ForEachHardwareRecursive(root, root.Name, (node, displayName) =>
+                {
+                    foreach (ISensor s in node.Sensors)
+                    {
+                        string id = s.Identifier.ToString();
+                        if (_activeCustomById.TryGetValue(id, out var cfg))
+                        {
+                            _boundCustomSensors.Add(new BoundCustomSensor(root, s, cfg, displayName));
+                            _customHardwareRoots.Add(root);
+                        }
+                    }
+                });
+            }
+            catch { }
+        }
     }
 
     private void DetectStaticCapabilities()
@@ -304,10 +344,14 @@ public sealed class SensorMonitor : IDisposable
         try
         {
             using var cpuSearcher = new ManagementObjectSearcher("SELECT Name FROM Win32_Processor");
-            foreach (ManagementObject obj in cpuSearcher.Get())
+            using var cpuResults = cpuSearcher.Get();
+            foreach (ManagementBaseObject obj in cpuResults)
             {
-                _cachedCpuName = obj["Name"]?.ToString()?.Trim();
-                break;
+                using (obj)
+                {
+                    _cachedCpuName = obj["Name"]?.ToString()?.Trim();
+                    break;
+                }
             }
         }
         catch { }
@@ -315,20 +359,24 @@ public sealed class SensorMonitor : IDisposable
         try
         {
             using var gpuSearcher = new ManagementObjectSearcher("SELECT Name, PNPDeviceID FROM Win32_VideoController");
-            foreach (ManagementObject obj in gpuSearcher.Get())
+            using var gpuResults = gpuSearcher.Get();
+            foreach (ManagementBaseObject obj in gpuResults)
             {
-                string? name = obj["Name"]?.ToString()?.Trim();
-                string? pnpId = obj["PNPDeviceID"]?.ToString();
-                if (string.IsNullOrWhiteSpace(name)) continue;
+                using (obj)
+                {
+                    string? name = obj["Name"]?.ToString()?.Trim();
+                    string? pnpId = obj["PNPDeviceID"]?.ToString();
+                    if (string.IsNullOrWhiteSpace(name)) continue;
 
-                // Ignore virtual/software display adapters (Parsec, RDP, Microsoft Basic Display, etc.)
-                if (string.IsNullOrWhiteSpace(pnpId) || !pnpId.StartsWith("PCI\\", StringComparison.OrdinalIgnoreCase))
-                    continue;
+                    // Ignore virtual/software display adapters (Parsec, RDP, Microsoft Basic Display, etc.)
+                    if (string.IsNullOrWhiteSpace(pnpId) || !pnpId.StartsWith("PCI\\", StringComparison.OrdinalIgnoreCase))
+                        continue;
 
-                if (IsLikelyDiscreteGpu(name))
-                    _cachedDgpuName ??= name;
-                else
-                    _cachedIgpuName ??= name;
+                    if (IsLikelyDiscreteGpu(name))
+                        _cachedDgpuName ??= name;
+                    else
+                        _cachedIgpuName ??= name;
+                }
             }
         }
         catch { }
@@ -344,8 +392,6 @@ public sealed class SensorMonitor : IDisposable
 
         if (_hasBattery)
             _cachedFullCapacityWh = ReadBatteryFullCapacityWh();
-
-        _hasHardwarePowerMeter = ReadHardwarePowerMeterW().HasValue;
     }
 
     public TelemetrySnapshot Read(AppSettings settings)
@@ -358,6 +404,9 @@ public sealed class SensorMonitor : IDisposable
 
     private TelemetrySnapshot ReadCore(AppSettings settings)
     {
+        if (_disposed)
+            return new TelemetrySnapshot { Timestamp = DateTime.UtcNow, IsElevated = _isElevated, CpuName = _cachedCpuName ?? "CPU" };
+
         string cpuName = _cachedCpuName ?? "CPU";
         double? cpuPowerW = null;
         double? cpuTempC = null;
@@ -372,6 +421,9 @@ public sealed class SensorMonitor : IDisposable
         double? dgpuTempC = null;
 
         bool hasCustom = _activeCustomList.Count > 0;
+        if (hasCustom && _bindingsDirty)
+            RebuildCustomBindingsLocked();
+
         Dictionary<string, CustomSensorReading>? customFound = hasCustom ? new Dictionary<string, CustomSensorReading>(_activeCustomList.Count, StringComparer.Ordinal) : null;
 
         if (_lhmOpened)
@@ -380,7 +432,7 @@ public sealed class SensorMonitor : IDisposable
             {
                 foreach (IHardware hw in _computer.Hardware)
                 {
-                    bool hwHasCustom = hasCustom && HardwareContainsAnySensor(hw, _activeCustomById);
+                    bool hwHasCustom = hasCustom && _customHardwareRoots.Contains(hw);
                     if (_lhmProbed && !hwHasCustom)
                     {
                         // Prune LHM nodes that yield zero power/temp telemetry (e.g. D3D-only iGPU or unsupported CPUID)
@@ -394,10 +446,10 @@ public sealed class SensorMonitor : IDisposable
                     }
 
                     hw.Update();
-                    foreach (IHardware sub in hw.SubHardware) sub.Update();
-
-                    if (hwHasCustom && customFound is not null)
-                        ReadMatchingCustomSensors(hw, _activeCustomById, customFound);
+                    if (hwHasCustom && hw.SubHardware.Length > 0)
+                        UpdateHardwareTree(hw.SubHardware);
+                    else
+                        foreach (IHardware sub in hw.SubHardware) sub.Update();
 
                     switch (hw.HardwareType)
                     {
@@ -500,7 +552,23 @@ public sealed class SensorMonitor : IDisposable
                 dischargeRateW) ?? battery.OsEta
             : null;
 
-        double? hwWallW = _hasHardwarePowerMeter ? ReadHardwarePowerMeterW() : null;
+        if (hasCustom && customFound is not null)
+        {
+            for (int i = 0; i < _boundCustomSensors.Count; i++)
+            {
+                BoundCustomSensor b = _boundCustomSensors[i];
+                double? val = b.Sensor.Value is float f && !float.IsNaN(f) && !float.IsInfinity(f) ? f : null;
+                string label = string.IsNullOrWhiteSpace(b.Config.Label) ? b.Sensor.Name : b.Config.Label;
+                customFound[b.Config.Id] = new CustomSensorReading(b.Config.Id, label, b.DisplayHardwareName, b.Sensor.SensorType.ToString(), val);
+            }
+        }
+
+        double? hwWallW = null;
+        if (battery.PowerOnline != false && _hardwarePowerMeterAvailable != false)
+        {
+            hwWallW = ReadHardwarePowerMeterW(out bool meterFound);
+            _hardwarePowerMeterAvailable = meterFound;
+        }
         double restWatts = settings.EffectiveRestOfSystemWatts(_hasBattery);
 
         var (wallW, wallEstimated, systemW) = PowerCalculator.ComputeWallAndSystemPower(
@@ -623,28 +691,32 @@ public sealed class SensorMonitor : IDisposable
         try
         {
             using var searcher = new ManagementObjectSearcher("root\\WMI", "SELECT PowerOnline, Charging, Discharging, ChargeRate, DischargeRate, Voltage, RemainingCapacity FROM BatteryStatus");
-            foreach (ManagementObject obj in searcher.Get())
+            using var results = searcher.Get();
+            foreach (ManagementBaseObject obj in results)
             {
-                powerOnline = obj["PowerOnline"] as bool? ?? powerOnline;
-                charging = obj["Charging"] as bool? ?? charging;
-                discharging = obj["Discharging"] as bool? ?? discharging;
+                using (obj)
+                {
+                    powerOnline = obj["PowerOnline"] as bool? ?? powerOnline;
+                    charging = obj["Charging"] as bool? ?? charging;
+                    discharging = obj["Discharging"] as bool? ?? discharging;
 
-                double? chargeW = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["ChargeRate"] ?? 0), 500_000);
-                double? dischargeW = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["DischargeRate"] ?? 0), 500_000);
-                double? voltageV = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["Voltage"] ?? 0), 50_000);
-                double? remWh = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["RemainingCapacity"] ?? 0), 500_000);
+                    double? chargeW = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["ChargeRate"] ?? 0), 500_000);
+                    double? dischargeW = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["DischargeRate"] ?? 0), 500_000);
+                    double? voltageV = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["Voltage"] ?? 0), 50_000);
+                    double? remWh = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["RemainingCapacity"] ?? 0), 500_000);
 
-                if (voltageV.HasValue) _cachedBatteryVoltageV = voltageV;
-                if (remWh.HasValue) remainingWh = remWh;
+                    if (voltageV.HasValue) _cachedBatteryVoltageV = voltageV;
+                    if (remWh.HasValue) remainingWh = remWh;
 
-                if (charging == true && chargeW.HasValue)
-                    signedW = chargeW.Value;
-                else if (discharging == true && dischargeW.HasValue)
-                    signedW = -dischargeW.Value;
-                else
-                    signedW ??= 0.0;
+                    if (charging == true && chargeW.HasValue)
+                        signedW = chargeW.Value;
+                    else if (discharging == true && dischargeW.HasValue)
+                        signedW = -dischargeW.Value;
+                    else
+                        signedW ??= 0.0;
 
-                break;
+                    break;
+                }
             }
         }
         catch { }
@@ -659,54 +731,6 @@ public sealed class SensorMonitor : IDisposable
         double? RemainingWh,
         double? ChargePercent,
         TimeSpan? OsEta);
-
-    private static bool HardwareContainsAnySensor(IHardware hw, Dictionary<string, CustomSensorConfig> activeById)
-    {
-        foreach (ISensor s in hw.Sensors)
-        {
-            if (activeById.ContainsKey(s.Identifier.ToString()))
-                return true;
-        }
-        foreach (IHardware sub in hw.SubHardware)
-        {
-            foreach (ISensor s in sub.Sensors)
-            {
-                if (activeById.ContainsKey(s.Identifier.ToString()))
-                    return true;
-            }
-        }
-        return false;
-    }
-
-    private static void ReadMatchingCustomSensors(
-        IHardware hw,
-        Dictionary<string, CustomSensorConfig> activeById,
-        Dictionary<string, CustomSensorReading> dest)
-    {
-        foreach (ISensor s in hw.Sensors)
-        {
-            string id = s.Identifier.ToString();
-            if (activeById.TryGetValue(id, out var cfg))
-            {
-                double? val = s.Value is float f && !float.IsNaN(f) && !float.IsInfinity(f) ? f : null;
-                string label = string.IsNullOrWhiteSpace(cfg.Label) ? s.Name : cfg.Label;
-                dest[id] = new CustomSensorReading(id, label, hw.Name, s.SensorType.ToString(), val);
-            }
-        }
-        foreach (IHardware sub in hw.SubHardware)
-        {
-            foreach (ISensor s in sub.Sensors)
-            {
-                string id = s.Identifier.ToString();
-                if (activeById.TryGetValue(id, out var cfg))
-                {
-                    double? val = s.Value is float f && !float.IsNaN(f) && !float.IsInfinity(f) ? f : null;
-                    string label = string.IsNullOrWhiteSpace(cfg.Label) ? s.Name : cfg.Label;
-                    dest[id] = new CustomSensorReading(id, label, $"{hw.Name} · {sub.Name}", s.SensorType.ToString(), val);
-                }
-            }
-        }
-    }
 
     private static void PopulateBuiltInCustomSensors(
         Dictionary<string, CustomSensorConfig> activeById,
@@ -772,7 +796,7 @@ public sealed class SensorMonitor : IDisposable
         }
     }
 
-    private static double? PickSensor(IHardware hw, SensorType type, params string[] preferredNames)
+    internal static double? PickSensor(IHardware hw, SensorType type, params string[] preferredNames)
     {
         ISensor? first = null;
         ISensor? partial = null;
@@ -793,9 +817,10 @@ public sealed class SensorMonitor : IDisposable
                     }
                     break;
                 }
-                if (i < bestPrefIdx && s.Name.Contains(preferredNames[i], StringComparison.OrdinalIgnoreCase))
+                int partialRank = i + preferredNames.Length;
+                if (partialRank < bestPrefIdx && s.Name.Contains(preferredNames[i], StringComparison.OrdinalIgnoreCase))
                 {
-                    bestPrefIdx = i + preferredNames.Length;
+                    bestPrefIdx = partialRank;
                     partial = s;
                 }
             }
@@ -829,7 +854,7 @@ public sealed class SensorMonitor : IDisposable
     {
         return Regex.IsMatch(
             name,
-            @"\b(A3[1578]0|A5[58]0|A7[57]0|B5[78]0|B7[57]0|Pro\s+[AB]\d+)\b",
+            @"\b(A3[1578]0M?|A5[3578]0M?|A7[357]0M?|B5[78]0M?|B7[57]0M?|Pro\s+[AB]\d+)\b",
             RegexOptions.IgnoreCase);
     }
 
@@ -853,31 +878,41 @@ public sealed class SensorMonitor : IDisposable
         try
         {
             using var searcher = new ManagementObjectSearcher("root\\WMI", "SELECT FullChargedCapacity FROM BatteryFullChargedCapacity");
-            foreach (ManagementObject obj in searcher.Get())
+            using var results = searcher.Get();
+            foreach (ManagementBaseObject obj in results)
             {
-                var fullWh = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["FullChargedCapacity"] ?? 0), 500_000);
-                if (fullWh.HasValue) return fullWh;
+                using (obj)
+                {
+                    var fullWh = SanitizeAcpiMilliValue(Convert.ToUInt32(obj["FullChargedCapacity"] ?? 0), 500_000);
+                    if (fullWh.HasValue) return fullWh;
+                }
             }
         }
         catch { }
         return null;
     }
 
-    private static double? ReadHardwarePowerMeterW()
+    private static double? ReadHardwarePowerMeterW(out bool meterFound)
     {
+        meterFound = false;
         try
         {
             using var searcher = new ManagementObjectSearcher("root\\CIMV2\\power", "SELECT CurrentReading, UnitType FROM Win32_PowerMeter");
-            foreach (ManagementObject obj in searcher.Get())
+            using var results = searcher.Get();
+            foreach (ManagementBaseObject obj in results)
             {
-                object? raw = obj["CurrentReading"];
-                if (raw is null) continue;
-                double val = Convert.ToDouble(raw);
-                if (val <= 0) continue;
+                using (obj)
+                {
+                    meterFound = true;
+                    object? raw = obj["CurrentReading"];
+                    if (raw is null) continue;
+                    double val = Convert.ToDouble(raw);
+                    if (val <= 0) continue;
 
-                uint unitType = obj["UnitType"] is not null ? Convert.ToUInt32(obj["UnitType"]) : 0;
-                double watts = unitType == 1 ? val : val / 1000.0;
-                if (watts is > 0.5 and < 2000.0) return watts;
+                    uint unitType = obj["UnitType"] is not null ? Convert.ToUInt32(obj["UnitType"]) : 0;
+                    double watts = unitType == 1 ? val : val / 1000.0;
+                    if (watts is > 0.5 and < 2000.0) return watts;
+                }
             }
         }
         catch { }
@@ -894,9 +929,11 @@ public sealed class SensorMonitor : IDisposable
         using Stream? resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream(EmbeddedPawnIoResourceName);
         if (resStream is null) return false;
 
-        string tempExe = Path.Combine(Path.GetTempPath(), $"WattMeter-PawnIO-{Environment.ProcessId}.exe");
+        string? privDir = null;
         try
         {
+            privDir = StartupManager.CreatePrivilegedTempDir();
+            string tempExe = Path.Combine(privDir, "PawnIO_setup.exe");
             using (var fs = new FileStream(tempExe, FileMode.Create, FileAccess.Write, FileShare.None))
             {
                 resStream.CopyTo(fs);
@@ -921,7 +958,10 @@ public sealed class SensorMonitor : IDisposable
         }
         finally
         {
-            try { if (File.Exists(tempExe)) File.Delete(tempExe); } catch { }
+            if (privDir is not null)
+            {
+                try { if (Directory.Exists(privDir)) Directory.Delete(privDir, recursive: true); } catch { }
+            }
         }
     }
 
@@ -934,12 +974,17 @@ public sealed class SensorMonitor : IDisposable
 
     public void Dispose()
     {
-        _intelMsr.Dispose();
-        _intelIgcl.Dispose();
-        if (_lhmOpened)
+        lock (_readLock)
         {
-            try { _computer.Close(); } catch { }
-            _lhmOpened = false;
+            if (_disposed) return;
+            _disposed = true;
+            _intelMsr.Dispose();
+            _intelIgcl.Dispose();
+            if (_lhmOpened)
+            {
+                try { _computer.Close(); } catch { }
+                _lhmOpened = false;
+            }
         }
     }
 }

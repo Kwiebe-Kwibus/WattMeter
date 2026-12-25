@@ -1,17 +1,18 @@
 using System.ComponentModel;
 using System.Diagnostics;
-using System.Security.Principal;
 
 namespace WattMeter;
 
 internal static class Program
 {
     private const string MutexName = "Local\\WattMeter_SingleInstance";
-    private const string ShowEventName = "Local\\WattMeter_ShowFlyout";
+    internal const string ShowEventName = "Local\\WattMeter_ShowFlyout";
 
     [STAThread]
     private static void Main(string[] args)
     {
+        WaitForParentProcessIfRequested(args);
+
         try
         {
             if (EventWaitHandle.TryOpenExisting(ShowEventName, out EventWaitHandle? existingSignal))
@@ -29,7 +30,7 @@ internal static class Program
             return;
         }
 
-        bool isElevated = IsAdministrator();
+        bool isElevated = StartupManager.IsCurrentProcessAdmin();
         bool skipElevate = args.Contains("--no-elevate", StringComparer.OrdinalIgnoreCase)
                         || args.Contains("--elevated-child", StringComparer.OrdinalIgnoreCase);
 
@@ -38,24 +39,58 @@ internal static class Program
             return;
         }
 
-        using var mutex = new Mutex(true, MutexName, out bool createdNew);
-        if (!createdNew)
+        Mutex mutex;
+        bool createdNew;
+        try
         {
-            if (EventWaitHandle.TryOpenExisting(ShowEventName, out EventWaitHandle? signal))
-            {
-                using (signal) { signal.Set(); }
-            }
+            mutex = new Mutex(true, MutexName, out createdNew);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Another elevated instance is still starting up.
             return;
         }
 
-        ApplicationConfiguration.Initialize();
-        Application.Run(new TrayAppContext(isElevated));
+        using (mutex)
+        {
+            if (!createdNew)
+            {
+                try
+                {
+                    if (EventWaitHandle.TryOpenExisting(ShowEventName, out EventWaitHandle? signal))
+                    {
+                        using (signal) { signal.Set(); }
+                    }
+                }
+                catch (UnauthorizedAccessException) { }
+                return;
+            }
+
+            ApplicationConfiguration.Initialize();
+            Application.Run(new TrayAppContext(isElevated));
+        }
     }
 
-    private static bool IsAdministrator()
+    private static void WaitForParentProcessIfRequested(string[] args)
     {
-        using var identity = WindowsIdentity.GetCurrent();
-        return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (!args[i].Equals("--wait-for-pid", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            if (int.TryParse(args[i + 1], out int parentPid) && parentPid > 0 && parentPid != Environment.ProcessId)
+            {
+                try
+                {
+                    using var parent = Process.GetProcessById(parentPid);
+                    parent.WaitForExit(5000);
+                }
+                catch (ArgumentException) { }
+                catch (InvalidOperationException) { }
+                catch (Win32Exception) { }
+            }
+            break;
+        }
     }
 
     private static bool TryRelaunchElevated()
@@ -65,7 +100,7 @@ internal static class Program
 
         try
         {
-            Process.Start(new ProcessStartInfo(exePath, "--elevated-child")
+            Process.Start(new ProcessStartInfo(exePath, $"--elevated-child --wait-for-pid {Environment.ProcessId}")
             {
                 Verb = "runas",
                 UseShellExecute = true

@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Security.AccessControl;
+using System.Security.Principal;
 
 namespace WattMeter;
 
@@ -8,11 +10,15 @@ public sealed class TrayAppContext : ApplicationContext
     private readonly SensorMonitor _monitor;
     private readonly TrayIconRenderer _iconRenderer;
     private readonly NotifyIcon _notifyIcon;
+    private readonly ContextMenuStrip _contextMenu;
     private readonly FlyoutForm _flyout;
-    private readonly System.Windows.Forms.Timer _timer;
     private readonly bool _isElevated;
     private readonly EventWaitHandle _showSignal;
     private readonly CancellationTokenSource _signalCts = new();
+    private readonly SemaphoreSlim _pollWake = new(0, 1);
+    private readonly Task _pollTask;
+    private volatile int _pollIntervalMs;
+    private TelemetrySnapshot? _lastRawSnapshot;
 
     private readonly Dictionary<string, EmaSmoother> _smoothers = new()
     {
@@ -41,6 +47,7 @@ public sealed class TrayAppContext : ApplicationContext
 
     private readonly Dictionary<string, EmaSmoother> _customSmoothers = new(StringComparer.Ordinal);
 
+    private Font? _openMenuFont;
     private ToolStripMenuItem _autostartItem = null!;
     private ToolStripMenuItem _smoothingItem = null!;
     private ToolStripMenuItem _modeMenu = null!;
@@ -53,13 +60,13 @@ public sealed class TrayAppContext : ApplicationContext
     {
         _isElevated = isElevated;
         _settings = AppSettings.Load();
+        _pollIntervalMs = _settings.PollIntervalMs;
         _monitor = new SensorMonitor(isElevated, _settings);
         _iconRenderer = new TrayIconRenderer();
 
         _flyout = new FlyoutForm(
             _settings,
             ResetMinMax,
-            OpenSettingsDialog,
             () => RestartAsAdmin(),
             isElevated,
             () => _monitor.DiscoverAllSensors(_settings),
@@ -68,11 +75,12 @@ public sealed class TrayAppContext : ApplicationContext
         // Ensure window handle exists before background listeners call BeginInvoke.
         _ = _flyout.Handle;
 
+        _contextMenu = BuildContextMenu();
         _notifyIcon = new NotifyIcon
         {
             Visible = true,
             Text = $"WattMeter v{FlyoutForm.AppVersion} — Initializing...",
-            ContextMenuStrip = BuildContextMenu()
+            ContextMenuStrip = _contextMenu
         };
 
         _notifyIcon.MouseClick += (_, e) =>
@@ -81,26 +89,40 @@ public sealed class TrayAppContext : ApplicationContext
                 _flyout.ToggleNearTaskbar();
         };
 
-        _showSignal = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\WattMeter_ShowFlyout");
+        _showSignal = CreateShowSignalEvent();
         StartSignalListener();
+        _pollTask = Task.Run(PollLoopAsync);
+    }
 
-        _timer = new System.Windows.Forms.Timer { Interval = _settings.PollIntervalMs };
-        _timer.Tick += (_, _) => SampleAndRefresh();
-        _timer.Start();
-
-        // Prime baseline off the UI thread so launch is instant, then publish first delta ~160ms later.
-        _ = Task.Run(async () =>
+    private static EventWaitHandle CreateShowSignalEvent()
+    {
+        try
         {
-            try
+            var security = new EventWaitHandleSecurity();
+            using var identity = WindowsIdentity.GetCurrent();
+            if (identity.User is not null)
             {
-                StartupManager.RefreshExistingTaskIfNeeded(_isElevated);
-                _ = _monitor.Read(_settings);
-                await Task.Delay(160, _signalCts.Token);
-                if (!_signalCts.IsCancellationRequested)
-                    _flyout.BeginInvoke(SampleAndRefresh);
+                security.AddAccessRule(new EventWaitHandleAccessRule(
+                    identity.User,
+                    EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize,
+                    AccessControlType.Allow));
             }
-            catch { }
-        });
+            security.AddAccessRule(new EventWaitHandleAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                EventWaitHandleRights.FullControl,
+                AccessControlType.Allow));
+
+            return EventWaitHandleAcl.Create(
+                initialState: false,
+                mode: EventResetMode.AutoReset,
+                name: Program.ShowEventName,
+                createdNew: out _,
+                eventSecurity: security);
+        }
+        catch
+        {
+            return new EventWaitHandle(false, EventResetMode.AutoReset, Program.ShowEventName);
+        }
     }
 
     private void StartSignalListener()
@@ -113,19 +135,74 @@ public sealed class TrayAppContext : ApplicationContext
                 int idx = WaitHandle.WaitAny(handles);
                 if (idx == 0 && !_signalCts.IsCancellationRequested)
                 {
-                    try
-                    {
-                        _flyout.BeginInvoke(_flyout.ShowNearTaskbar);
-                    }
-                    catch { }
+                    PostToUi(_flyout.ShowNearTaskbar);
                 }
             }
         });
     }
 
-    private void SampleAndRefresh()
+    private async Task PollLoopAsync()
     {
-        TelemetrySnapshot raw = _monitor.Read(_settings);
+        CancellationToken ct = _signalCts.Token;
+        try
+        {
+            StartupManager.RefreshExistingTaskIfNeeded(_isElevated);
+            if (!StartupManager.IsCacheInitialized)
+                StartupManager.RefreshAutostartCache();
+            PostToUi(_flyout.RefreshAutostartStatus);
+
+            // Prime energy/rate baselines off the UI thread, then publish the first real delta shortly after.
+            _ = _monitor.Read(_settings);
+            await Task.Delay(160, ct).ConfigureAwait(false);
+
+            while (!ct.IsCancellationRequested)
+            {
+                TelemetrySnapshot raw = _monitor.Read(_settings);
+                PostToUi(() => ApplySnapshot(raw));
+                try
+                {
+                    await _pollWake.WaitAsync(_pollIntervalMs, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch { }
+    }
+
+    private void TriggerImmediatePoll()
+    {
+        if (_signalCts.IsCancellationRequested) return;
+        try
+        {
+            if (_pollWake.CurrentCount == 0)
+                _pollWake.Release();
+        }
+        catch (ObjectDisposedException) { }
+        catch (SemaphoreFullException) { }
+    }
+
+    private void PostToUi(Action action)
+    {
+        if (_signalCts.IsCancellationRequested || _flyout.IsDisposed || !_flyout.IsHandleCreated)
+            return;
+        try
+        {
+            _flyout.BeginInvoke(action);
+        }
+        catch (ObjectDisposedException) { }
+        catch (InvalidOperationException) { }
+    }
+
+    private void ApplySnapshot(TelemetrySnapshot raw)
+    {
+        if (_signalCts.IsCancellationRequested || _flyout.IsDisposed)
+            return;
+
+        _lastRawSnapshot = raw;
         bool smooth = _settings.SmoothingEnabled;
 
         CustomSensorReading[] smoothedCustom = raw.CustomSensors.Count > 0
@@ -178,7 +255,11 @@ public sealed class TrayAppContext : ApplicationContext
             hist.Add(now, cs.Value);
         }
 
-        _notifyIcon.Icon = _iconRenderer.Render(snap, _settings);
+        Icon nextIcon = _iconRenderer.Render(snap, _settings, out Icon? previousIcon);
+        if (!ReferenceEquals(_notifyIcon.Icon, nextIcon))
+            _notifyIcon.Icon = nextIcon;
+        previousIcon?.Dispose();
+
         string tooltip = BuildTooltip(snap);
         if (tooltip != _lastTooltip)
         {
@@ -225,12 +306,13 @@ public sealed class TrayAppContext : ApplicationContext
     {
         var menu = AppleTheme.CreateDarkMenu();
 
-        var openItem = new ToolStripMenuItem($"Open WattMeter v{FlyoutForm.AppVersion}") { Font = new Font(menu.Font, FontStyle.Bold) };
+        _openMenuFont = new Font(menu.Font, FontStyle.Bold);
+        var openItem = new ToolStripMenuItem($"Open WattMeter v{FlyoutForm.AppVersion}") { Font = _openMenuFont };
         openItem.Click += (_, _) => _flyout.ShowNearTaskbar();
         menu.Items.Add(openItem);
 
         var settingsItem = new ToolStripMenuItem("Settings...");
-        settingsItem.Click += (_, _) => OpenSettingsDialog();
+        settingsItem.Click += (_, _) => _flyout.ShowSettingsNearTaskbar();
         menu.Items.Add(settingsItem);
 
         menu.Items.Add(new ToolStripSeparator());
@@ -258,7 +340,7 @@ public sealed class TrayAppContext : ApplicationContext
             _settings.SmoothingEnabled = !_settings.SmoothingEnabled;
             _smoothingItem.Checked = _settings.SmoothingEnabled;
             _settings.Save();
-            SampleAndRefresh();
+            RefreshDisplayFromLastSnapshot();
         };
         menu.Items.Add(_smoothingItem);
 
@@ -270,13 +352,13 @@ public sealed class TrayAppContext : ApplicationContext
         {
             _settings.UseFahrenheit = false;
             _settings.Save();
-            SampleAndRefresh();
+            RefreshDisplayFromLastSnapshot();
         };
         _fItem.Click += (_, _) =>
         {
             _settings.UseFahrenheit = true;
             _settings.Save();
-            SampleAndRefresh();
+            RefreshDisplayFromLastSnapshot();
         };
         unitMenu.DropDownItems.Add(_cItem);
         unitMenu.DropDownItems.Add(_fItem);
@@ -289,7 +371,7 @@ public sealed class TrayAppContext : ApplicationContext
         // Autostart
         _autostartItem = new ToolStripMenuItem("Start with Windows (Silent / No UAC)")
         {
-            Checked = StartupManager.IsSilentAutostartEnabled()
+            Checked = StartupManager.GetCachedAutostartEnabled()
         };
         _autostartItem.Click += (_, _) =>
         {
@@ -297,6 +379,7 @@ public sealed class TrayAppContext : ApplicationContext
             if (StartupManager.SetSilentAutostart(target, out string err))
             {
                 _autostartItem.Checked = target;
+                _flyout.RefreshAutostartStatus();
             }
             else
             {
@@ -331,7 +414,7 @@ public sealed class TrayAppContext : ApplicationContext
         {
             _settings.SetTrayPreset(mode);
             _settings.Save();
-            SampleAndRefresh();
+            RefreshDisplayFromLastSnapshot();
         };
         parent.DropDownItems.Add(item);
     }
@@ -342,8 +425,9 @@ public sealed class TrayAppContext : ApplicationContext
         item.Click += (_, _) =>
         {
             _settings.PollIntervalMs = intervalMs;
-            _timer.Interval = intervalMs;
+            _pollIntervalMs = intervalMs;
             _settings.Save();
+            TriggerImmediatePoll();
         };
         parent.DropDownItems.Add(item);
     }
@@ -360,17 +444,56 @@ public sealed class TrayAppContext : ApplicationContext
         _smoothingItem.Checked = _settings.SmoothingEnabled;
         _cItem.Checked = !_settings.UseFahrenheit;
         _fItem.Checked = _settings.UseFahrenheit;
-        _autostartItem.Checked = StartupManager.IsSilentAutostartEnabled();
+        _autostartItem.Checked = StartupManager.GetCachedAutostartEnabled();
+
+        _ = Task.Run(() =>
+        {
+            bool prev = StartupManager.GetCachedAutostartEnabled();
+            bool curr = StartupManager.RefreshAutostartCache();
+            if (curr != prev)
+                PostToUi(() =>
+                {
+                    _autostartItem.Checked = curr;
+                    _flyout.RefreshAutostartStatus();
+                });
+        });
     }
 
-    private void OpenSettingsDialog() => _flyout.ShowSettingsNearTaskbar();
+    private void RefreshDisplayFromLastSnapshot()
+    {
+        if (_lastRawSnapshot is not null)
+            ApplySnapshot(_lastRawSnapshot);
+        else
+            TriggerImmediatePoll();
+    }
 
     private void OnSettingsChanged()
     {
-        _timer.Interval = _settings.PollIntervalMs;
+        _pollIntervalMs = _settings.PollIntervalMs;
         _monitor.SyncActiveCustomSensors(_settings);
+        PruneInactiveCustomCaches();
         _flyout.RefreshAutostartStatus();
-        SampleAndRefresh();
+        RefreshDisplayFromLastSnapshot();
+        TriggerImmediatePoll();
+    }
+
+    private void PruneInactiveCustomCaches()
+    {
+        var activeIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var cfg in _settings.GetAllActiveCustomSensors())
+            activeIds.Add(cfg.Id);
+
+        foreach (string id in _customSmoothers.Keys.ToList())
+        {
+            if (!activeIds.Contains(id))
+                _customSmoothers.Remove(id);
+        }
+
+        foreach (string key in _histories.Keys.ToList())
+        {
+            if (key.StartsWith("custom:", StringComparison.Ordinal) && !activeIds.Contains(key[7..]))
+                _histories.Remove(key);
+        }
     }
 
     private void ResetMinMax()
@@ -385,7 +508,7 @@ public sealed class TrayAppContext : ApplicationContext
         if (string.IsNullOrWhiteSpace(exe)) return false;
         try
         {
-            Process.Start(new ProcessStartInfo(exe, "--elevated-child")
+            Process.Start(new ProcessStartInfo(exe, $"--elevated-child --wait-for-pid {Environment.ProcessId}")
             {
                 Verb = "runas",
                 UseShellExecute = true
@@ -403,14 +526,17 @@ public sealed class TrayAppContext : ApplicationContext
     protected override void ExitThreadCore()
     {
         _signalCts.Cancel();
-        _timer.Stop();
-        _timer.Dispose();
+        try { if (_pollWake.CurrentCount == 0) _pollWake.Release(); } catch { }
+        try { _pollTask.Wait(1500); } catch { }
         _notifyIcon.Visible = false;
         _notifyIcon.Dispose();
+        _contextMenu.Dispose();
+        _openMenuFont?.Dispose();
         _iconRenderer.Dispose();
         _flyout.Dispose();
         _monitor.Dispose();
         _showSignal.Dispose();
+        _pollWake.Dispose();
         _signalCts.Dispose();
         base.ExitThreadCore();
     }
